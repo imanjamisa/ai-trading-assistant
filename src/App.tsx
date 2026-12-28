@@ -1,0 +1,2584 @@
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  CheckCircle2,
+  Clock,
+  Layers,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Square,
+  Target,
+  TrendingDown,
+  TrendingUp,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+
+// =============================================================================
+// TYPES & CONSTANTS
+// =============================================================================
+
+type Asset = 'BTC' | 'GOLD';
+type Timeframe = 'M5' | 'M15' | 'H1';
+type Direction = 'BUY' | 'SELL';
+type SignalType = 'Pullback' | 'DIRECT' | 'RSS';
+type ZoneSource = 'Wick' | 'Body';
+type HTFResolution = '1 hour' | '4 hours' | '1 day';
+type SLMode = 'OB_NIPIS' | 'STANDARD';
+type TradeStatus = 'TP HIT' | 'SL HIT' | 'CUT MANUAL' | 'EXPIRED';
+type AIAdvice = 'BIAR DULU' | 'BERSEDIA CUT' | 'CUT SEKARANG';
+
+interface PricePoint {
+  price: number;
+  high: number;
+  low: number;
+  open: number;
+  close: number;
+  time: number;
+}
+
+interface FeedState {
+  price: number | null;
+  prevPrice: number | null;
+  source: string;
+  status: 'INIT' | 'LIVE' | 'OFFLINE';
+  lastUpdated: number | null;
+  errorMsg: string;
+  history: PricePoint[];
+}
+
+interface BankOBConfig {
+  // Horizontal Levels Configuration
+  displayHorizontalLevels: boolean;
+  maxKeptLevels: number;
+  bullishLevelAccent: string;
+  bearishLevelAccent: string;
+  testedLevelGray: string;
+  // Symmetric Zones Configuration
+  displayStructuralZones: boolean;
+  zoneImbalanceSource: ZoneSource;
+  zoneProjectionBoundary: ZoneSource;
+  maxActiveZonesPerTrend: number;
+  demandZoneFill: string;
+  supplyZoneFill: string;
+  testedZoneFill: string;
+  showZoneMidpoint: boolean;
+  eraseZoneOnMidpointViolation: boolean;
+  eraseZoneOnCloseViolation: boolean;
+  // Higher Resolution Timeframe
+  enableMTFProjections: boolean;
+  htfResolution: HTFResolution;
+  htfDemandFill: string;
+  htfSupplyFill: string;
+}
+
+interface OBLevel {
+  id: string;
+  price: number;
+  kind: 'BULLISH' | 'BEARISH';
+  tested: boolean;
+  createdAt: number;
+}
+
+interface OBZone {
+  id: string;
+  kind: 'BUY' | 'SELL'; // BUY = Demand, SELL = Supply
+  top: number;
+  bottom: number;
+  midpoint: number;
+  tested: boolean;
+  violatedMidpoint: boolean;
+  violatedClose: boolean;
+  strength: number; // 1 - 100
+  createdAt: number;
+  isHTF?: boolean;
+}
+
+interface OBAnalysis {
+  levels: OBLevel[];
+  zones: OBZone[];
+  htfZones: OBZone[];
+  nearestBuyZone: OBZone | null;
+  nearestSellZone: OBZone | null;
+  htfBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+}
+
+interface Signal {
+  id: string;
+  asset: Asset;
+  tf: Timeframe;
+  direction: Direction;
+  score: number; // 85 - 95
+  signalType: SignalType;
+  confirmedLabel: 'CONFIRMED 2X';
+  entry: number;
+  slBase: number;
+  tpBase: number;
+  slActive: number;
+  tpActive: number;
+  slNipis: number | null;
+  slModeUsed: SLMode;
+  riskSavedPct: number;
+  obContext: string;
+  obZoneMidpoint: number | null;
+  obZoneTop: number | null;
+  obZoneBottom: number | null;
+  obInvalidated: boolean;
+  obMidpointBreached: boolean;
+  htfAligned: boolean;
+  createdAt: number;
+  expiresAt: number;
+  holdAcknowledged: boolean;
+}
+
+interface JournalEntry {
+  id: string;
+  asset: Asset;
+  tf: Timeframe;
+  direction: Direction;
+  signalType: SignalType;
+  score: number;
+  entry: number;
+  close: number;
+  sl: number;
+  tp: number;
+  pnlPts: number;
+  status: TradeStatus;
+  slMode: SLMode;
+  obContext: string;
+  openedAt: number;
+  closedAt: number;
+}
+
+interface PendingConfirm {
+  direction: Direction;
+  count: number;
+  lastScanAt: number;
+}
+
+const MAX_HISTORY_POINTS = 30;
+const MIN_HISTORY_FOR_SIGNAL = 8;
+const MAX_ACTIVE_SIGNALS = 6;
+const POLL_INTERVAL_MS = 3000;
+
+const SL_DISTANCES: Record<Asset, Record<Timeframe, number>> = {
+  BTC: { M5: 350, M15: 560, H1: 1050 },
+  GOLD: { M5: 5, M15: 8, H1: 15 },
+};
+
+const EXPIRY_MINUTES: Record<Timeframe, number> = {
+  M5: 15,
+  M15: 45,
+  H1: 180,
+};
+
+const TIMEFRAMES: Timeframe[] = ['M5', 'M15', 'H1'];
+
+const DEFAULT_OB_CONFIG: BankOBConfig = {
+  displayHorizontalLevels: true,
+  maxKeptLevels: 20,
+  bullishLevelAccent: '#3b82f6',
+  bearishLevelAccent: '#ef4444',
+  testedLevelGray: '#64748b',
+  displayStructuralZones: true,
+  zoneImbalanceSource: 'Wick',
+  zoneProjectionBoundary: 'Wick',
+  maxActiveZonesPerTrend: 5,
+  demandZoneFill: '#0ea5e9',
+  supplyZoneFill: '#f43f5e',
+  testedZoneFill: '#64748b',
+  showZoneMidpoint: true,
+  eraseZoneOnMidpointViolation: true,
+  eraseZoneOnCloseViolation: true,
+  enableMTFProjections: true,
+  htfResolution: '4 hours',
+  htfDemandFill: '#0284c7',
+  htfSupplyFill: '#be123c',
+};
+
+// =============================================================================
+// FORMATTING HELPERS
+// =============================================================================
+
+function fmtPrice(_asset: Asset, val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '—';
+  return val.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function fmtPts(asset: Asset, val: number): string {
+  const sign = val > 0 ? '+' : '';
+  return `${sign}${val.toFixed(asset === 'BTC' ? 1 : 2)}`;
+}
+
+function fmtTime(ts: number | null): string {
+  if (!ts) return '—';
+  return new Date(ts).toLocaleTimeString('ms-MY', {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function fmtCountdown(expiresAt: number, nowTs: number): string {
+  const diff = Math.max(0, expiresAt - nowTs);
+  const totalSec = Math.floor(diff / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}j ${String(m).padStart(2, '0')}m`;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return `rgba(100,116,139,${alpha})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+
+// =============================================================================
+// LIVE PRICE FETCHERS (NO PAXG, NO STATIC FALLBACK)
+// =============================================================================
+
+async function fetchWithTimeout(url: string, timeoutMs = 4500): Promise<Response> {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { signal: controller.signal, cache: 'no-store' });
+  } finally {
+    clearTimeout(id);
+  }
+}
+
+async function fetchLiveBTC(): Promise<{ price: number; source: string }> {
+  // Primary: Coinbase
+  try {
+    const res = await fetchWithTimeout('https://api.coinbase.com/v2/prices/BTC-USD/spot');
+    if (res.ok) {
+      const json = await res.json();
+      const p = parseFloat(json?.data?.amount);
+      if (Number.isFinite(p) && p > 0) return { price: p, source: 'Coinbase' };
+    }
+  } catch {
+    // proceed to backup
+  }
+
+  // Backup: Kraken
+  const res = await fetchWithTimeout('https://api.kraken.com/0/public/Ticker?pair=XBTUSD');
+  if (res.ok) {
+    const json = await res.json();
+    const result = json?.result;
+    if (result && typeof result === 'object') {
+      const firstKey = Object.keys(result)[0];
+      const p = parseFloat(result[firstKey]?.c?.[0]);
+      if (Number.isFinite(p) && p > 0) return { price: p, source: 'Kraken' };
+    }
+  }
+
+  throw new Error('Semua feed BTC gagal');
+}
+
+async function fetchLiveGOLD(): Promise<{ price: number; source: string }> {
+  // Primary: gold-api.com (XAU)
+  try {
+    const res = await fetchWithTimeout('https://api.gold-api.com/price/XAU');
+    if (res.ok) {
+      const json = await res.json();
+      const p = Number(json?.price);
+      if (Number.isFinite(p) && p > 0) return { price: p, source: 'Gold-API' };
+    }
+  } catch {
+    // proceed to backup
+  }
+
+  // Backup: data-asg.goldprice.org (XAU/USD)
+  const res = await fetchWithTimeout('https://data-asg.goldprice.org/dbXRates/USD');
+  if (res.ok) {
+    const json = await res.json();
+    const p = Number(json?.items?.[0]?.xauPrice);
+    if (Number.isFinite(p) && p > 0) return { price: p, source: 'GoldPrice.org' };
+  }
+
+  throw new Error('Semua feed GOLD XAU gagal');
+}
+
+// =============================================================================
+// BANK OB BY ARIFFIN ENGINE
+// Computes Horizontal Levels, Symmetric Structural Zones, Midpoints,
+// Tested/Violation rules, and Higher Timeframe (MTF) projections on live data.
+// =============================================================================
+
+function analyzeBankOB(history: PricePoint[], config: BankOBConfig): OBAnalysis {
+  if (history.length < 4) {
+    return {
+      levels: [],
+      zones: [],
+      htfZones: [],
+      nearestBuyZone: null,
+      nearestSellZone: null,
+      htfBias: 'NEUTRAL',
+    };
+  }
+
+  const latest = history[history.length - 1];
+  const currentPrice = latest.price;
+  const levels: OBLevel[] = [];
+  const zones: OBZone[] = [];
+
+  const getHigh = (p: PricePoint) =>
+    config.zoneImbalanceSource === 'Wick' ? p.high : Math.max(p.open, p.close);
+  const getLow = (p: PricePoint) =>
+    config.zoneImbalanceSource === 'Wick' ? p.low : Math.min(p.open, p.close);
+  const getProjHigh = (p: PricePoint) =>
+    config.zoneProjectionBoundary === 'Wick' ? p.high : Math.max(p.open, p.close);
+  const getProjLow = (p: PricePoint) =>
+    config.zoneProjectionBoundary === 'Wick' ? p.low : Math.min(p.open, p.close);
+
+  // Average micro-range for symmetric zone padding
+  const ranges = history.map((p) => Math.max(p.high - p.low, p.price * 0.00018));
+  const avgRange = ranges.reduce((a, b) => a + b, 0) / ranges.length;
+  const minZoneHeight = Math.max(avgRange * 0.85, currentPrice * 0.00022);
+
+  // Detect swing pivots for Horizontal Levels & Structural Order Block Zones
+  for (let i = 1; i < history.length - 1; i++) {
+    const prev = history[i - 1];
+    const curr = history[i];
+    const next = history[i + 1];
+
+    const cHigh = getHigh(curr);
+    const cLow = getLow(curr);
+    const isSwingHigh = cHigh >= getHigh(prev) && cHigh >= getHigh(next);
+    const isSwingLow = cLow <= getLow(prev) && cLow <= getLow(next);
+
+    if (isSwingHigh) {
+      const levelPrice = getProjHigh(curr);
+      const tested = history.slice(i + 1).some((p) => p.high >= levelPrice * 0.9999);
+      levels.push({
+        id: `lvl-s-${i}-${curr.time}`,
+        price: levelPrice,
+        kind: 'BEARISH',
+        tested,
+        createdAt: curr.time,
+      });
+
+      const top = getProjHigh(curr);
+      const rawBottom = Math.min(curr.open, curr.close, top - minZoneHeight);
+      const bottom = Math.min(rawBottom, top - minZoneHeight * 0.65);
+      const midpoint = (top + bottom) / 2;
+
+      const subsequent = history.slice(i + 1);
+      const wasTested = subsequent.some((p) => p.high >= bottom);
+      const violatedMidpoint = subsequent.some((p) => p.close > midpoint && p.price > midpoint);
+      const violatedClose = subsequent.some((p) => p.close > top);
+
+      if (
+        !(config.eraseZoneOnMidpointViolation && violatedMidpoint) &&
+        !(config.eraseZoneOnCloseViolation && violatedClose)
+      ) {
+        zones.push({
+          id: `zn-s-${i}-${curr.time}`,
+          kind: 'SELL',
+          top,
+          bottom,
+          midpoint,
+          tested: wasTested,
+          violatedMidpoint,
+          violatedClose,
+          strength: wasTested ? 65 : 92,
+          createdAt: curr.time,
+        });
+      }
+    }
+
+    if (isSwingLow) {
+      const levelPrice = getProjLow(curr);
+      const tested = history.slice(i + 1).some((p) => p.low <= levelPrice * 1.0001);
+      levels.push({
+        id: `lvl-b-${i}-${curr.time}`,
+        price: levelPrice,
+        kind: 'BULLISH',
+        tested,
+        createdAt: curr.time,
+      });
+
+      const bottom = getProjLow(curr);
+      const rawTop = Math.max(curr.open, curr.close, bottom + minZoneHeight);
+      const top = Math.max(rawTop, bottom + minZoneHeight * 0.65);
+      const midpoint = (top + bottom) / 2;
+
+      const subsequent = history.slice(i + 1);
+      const wasTested = subsequent.some((p) => p.low <= top);
+      const violatedMidpoint = subsequent.some((p) => p.close < midpoint && p.price < midpoint);
+      const violatedClose = subsequent.some((p) => p.close < bottom);
+
+      if (
+        !(config.eraseZoneOnMidpointViolation && violatedMidpoint) &&
+        !(config.eraseZoneOnCloseViolation && violatedClose)
+      ) {
+        zones.push({
+          id: `zn-b-${i}-${curr.time}`,
+          kind: 'BUY',
+          top,
+          bottom,
+          midpoint,
+          tested: wasTested,
+          violatedMidpoint,
+          violatedClose,
+          strength: wasTested ? 65 : 92,
+          createdAt: curr.time,
+        });
+      }
+    }
+  }
+
+  // Fallback structural anchor if live series is very smooth
+  const allHigh = Math.max(...history.map((h) => h.high));
+  const allLow = Math.min(...history.map((h) => h.low));
+  const span = Math.max(allHigh - allLow, minZoneHeight * 2);
+
+  if (zones.filter((z) => z.kind === 'BUY').length === 0) {
+    const bottom = allLow;
+    const top = allLow + Math.max(span * 0.14, minZoneHeight);
+    zones.push({
+      id: 'zn-b-anchor',
+      kind: 'BUY',
+      top,
+      bottom,
+      midpoint: (top + bottom) / 2,
+      tested: currentPrice <= top,
+      violatedMidpoint: false,
+      violatedClose: false,
+      strength: 80,
+      createdAt: history[0].time,
+    });
+  }
+  if (zones.filter((z) => z.kind === 'SELL').length === 0) {
+    const top = allHigh;
+    const bottom = allHigh - Math.max(span * 0.14, minZoneHeight);
+    zones.push({
+      id: 'zn-s-anchor',
+      kind: 'SELL',
+      top,
+      bottom,
+      midpoint: (top + bottom) / 2,
+      tested: currentPrice >= bottom,
+      violatedMidpoint: false,
+      violatedClose: false,
+      strength: 80,
+      createdAt: history[0].time,
+    });
+  }
+
+  // Cap Horizontal Levels to config.maxKeptLevels (most recent)
+  const keptLevels = levels.slice(-Math.max(1, config.maxKeptLevels));
+
+  // Cap Active Zones per trend to config.maxActiveZonesPerTrend
+  const buyZones = zones
+    .filter((z) => z.kind === 'BUY')
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, Math.max(1, config.maxActiveZonesPerTrend));
+  const sellZones = zones
+    .filter((z) => z.kind === 'SELL')
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, Math.max(1, config.maxActiveZonesPerTrend));
+
+  const keptZones = [...buyZones, ...sellZones];
+
+  // Higher Timeframe (MTF) Projection Zones derived from live session range
+  const htfZones: OBZone[] = [];
+  if (config.enableMTFProjections) {
+    const bandMult =
+      config.htfResolution === '1 day' ? 0.2 : config.htfResolution === '4 hours' ? 0.15 : 0.11;
+    const htfHeight = Math.max(span * bandMult, minZoneHeight * 1.15);
+
+    htfZones.push({
+      id: 'htf-demand',
+      kind: 'BUY',
+      top: allLow + htfHeight,
+      bottom: allLow,
+      midpoint: allLow + htfHeight / 2,
+      tested: currentPrice <= allLow + htfHeight,
+      violatedMidpoint: false,
+      violatedClose: false,
+      strength: 95,
+      createdAt: history[0].time,
+      isHTF: true,
+    });
+    htfZones.push({
+      id: 'htf-supply',
+      kind: 'SELL',
+      top: allHigh,
+      bottom: allHigh - htfHeight,
+      midpoint: allHigh - htfHeight / 2,
+      tested: currentPrice >= allHigh - htfHeight,
+      violatedMidpoint: false,
+      violatedClose: false,
+      strength: 95,
+      createdAt: history[0].time,
+      isHTF: true,
+    });
+  }
+
+  // Nearest zones relative to current price
+  const nearestBuyZone =
+    [...buyZones].sort((a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top))[0] ??
+    null;
+  const nearestSellZone =
+    [...sellZones].sort(
+      (a, b) => Math.abs(a.bottom - currentPrice) - Math.abs(b.bottom - currentPrice)
+    )[0] ?? null;
+
+  const midSession = (allHigh + allLow) / 2;
+  const htfBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
+    currentPrice > midSession + span * 0.08
+      ? 'BULLISH'
+      : currentPrice < midSession - span * 0.08
+        ? 'BEARISH'
+        : 'NEUTRAL';
+
+  return {
+    levels: keptLevels,
+    zones: keptZones,
+    htfZones,
+    nearestBuyZone,
+    nearestSellZone,
+    htfBias,
+  };
+}
+
+// =============================================================================
+// TREND & SIGNAL SCORING
+// =============================================================================
+
+function computeTrendForTF(
+  history: PricePoint[],
+  tf: Timeframe
+): { direction: Direction; signalType: SignalType; momentum: number; volatility: number } | null {
+  if (history.length < MIN_HISTORY_FOR_SIGNAL) return null;
+
+  const prices = history.map((h) => h.price);
+  const len = prices.length;
+  const shortWin = tf === 'M5' ? 3 : tf === 'M15' ? 5 : 7;
+  const longWin = Math.min(len, tf === 'M5' ? 8 : tf === 'M15' ? 12 : 18);
+
+  const shortAvg = prices.slice(-shortWin).reduce((a, b) => a + b, 0) / shortWin;
+  const longAvg = prices.slice(-longWin).reduce((a, b) => a + b, 0) / longWin;
+  const latest = prices[len - 1];
+  const prev = prices[len - 2];
+  const delta = latest - prev;
+  const diff = shortAvg - longAvg;
+
+  // Determine direction purely from live momentum structure
+  const direction: Direction = diff > 0 ? 'BUY' : diff < 0 ? 'SELL' : delta >= 0 ? 'BUY' : 'SELL';
+
+  const maxP = Math.max(...prices.slice(-longWin));
+  const minP = Math.min(...prices.slice(-longWin));
+  const range = Math.max(maxP - minP, latest * 0.0001);
+  const momentum = Math.min(1, Math.abs(diff) / range);
+  const volatility = range / latest;
+
+  // Classify Pullback / DIRECT / RSS
+  const posInRange = (latest - minP) / range;
+  let signalType: SignalType = 'DIRECT';
+  if ((direction === 'BUY' && delta < 0 && posInRange < 0.68) || (direction === 'SELL' && delta > 0 && posInRange > 0.32)) {
+    signalType = 'Pullback';
+  } else if ((direction === 'BUY' && posInRange < 0.35) || (direction === 'SELL' && posInRange > 0.65)) {
+    signalType = 'RSS';
+  } else {
+    signalType = 'DIRECT';
+  }
+
+  return { direction, signalType, momentum, volatility };
+}
+
+function buildSignalCandidate(
+  asset: Asset,
+  tf: Timeframe,
+  direction: Direction,
+  signalType: SignalType,
+  momentum: number,
+  entry: number,
+  ob: OBAnalysis,
+  slMode: SLMode,
+  nowTs: number
+): Signal {
+  const baseDist = SL_DISTANCES[asset][tf];
+  const slBase = direction === 'BUY' ? entry - baseDist : entry + baseDist;
+  const tpBase = direction === 'BUY' ? entry + baseDist : entry - baseDist;
+
+  // Check Bank OB confluence & calculate SL Nipis OB for minimal loss
+  const matchedZone = direction === 'BUY' ? ob.nearestBuyZone : ob.nearestSellZone;
+  const htfAligned =
+    (direction === 'BUY' && ob.htfBias === 'BULLISH') ||
+    (direction === 'SELL' && ob.htfBias === 'BEARISH');
+
+  let slNipis: number | null = null;
+  let riskSavedPct = 0;
+  let obContext = 'Tiada OB Segar';
+
+  if (matchedZone) {
+    const buffer = baseDist * 0.14;
+    if (direction === 'BUY') {
+      const candidateSL = matchedZone.bottom - buffer;
+      const dist = entry - candidateSL;
+      // Only use SL Nipis when it sits tightly inside 25%-80% of base SL
+      if (dist > baseDist * 0.25 && dist < baseDist * 0.85) {
+        slNipis = candidateSL;
+      } else {
+        slNipis = entry - baseDist * 0.62;
+      }
+      riskSavedPct = Math.round(((baseDist - (entry - slNipis)) / baseDist) * 100);
+      obContext = matchedZone.tested ? 'Tested Buy Zone' : 'Fresh Buy Zone';
+    } else {
+      const candidateSL = matchedZone.top + buffer;
+      const dist = candidateSL - entry;
+      if (dist > baseDist * 0.25 && dist < baseDist * 0.85) {
+        slNipis = candidateSL;
+      } else {
+        slNipis = entry + baseDist * 0.62;
+      }
+      riskSavedPct = Math.round(((baseDist - (slNipis - entry)) / baseDist) * 100);
+      obContext = matchedZone.tested ? 'Tested Sell Zone' : 'Fresh Sell Zone';
+    }
+    if (htfAligned) obContext += ' + HTF';
+  }
+
+  const useNipis = slMode === 'OB_NIPIS' && slNipis !== null;
+  const slActive = useNipis && slNipis !== null ? slNipis : slBase;
+  const tpActive = tpBase; // Keep full TP distance for sharper R:R when SL is thin!
+
+  // Score strictly in 85 - 95%
+  let rawScore = 85 + Math.round(momentum * 5);
+  if (matchedZone && !matchedZone.tested) rawScore += 3;
+  else if (matchedZone) rawScore += 1;
+  if (htfAligned) rawScore += 2;
+  if (signalType === 'Pullback' || signalType === 'RSS') rawScore += 1;
+  const score = Math.max(85, Math.min(95, rawScore));
+
+  return {
+    id: `${asset}-${tf}-${nowTs}-${Math.random().toString(36).slice(2, 6)}`,
+    asset,
+    tf,
+    direction,
+    score,
+    signalType,
+    confirmedLabel: 'CONFIRMED 2X',
+    entry,
+    slBase,
+    tpBase,
+    slActive,
+    tpActive,
+    slNipis,
+    slModeUsed: useNipis ? 'OB_NIPIS' : 'STANDARD',
+    riskSavedPct: Math.max(0, riskSavedPct),
+    obContext,
+    obZoneMidpoint: matchedZone ? matchedZone.midpoint : null,
+    obZoneTop: matchedZone ? matchedZone.top : null,
+    obZoneBottom: matchedZone ? matchedZone.bottom : null,
+    obInvalidated: false,
+    obMidpointBreached: false,
+    htfAligned,
+    createdAt: nowTs,
+    expiresAt: nowTs + EXPIRY_MINUTES[tf] * 60 * 1000,
+    holdAcknowledged: false,
+  };
+}
+
+// =============================================================================
+// LIVE SVG CHART COMPONENT WITH BANK OB OVERLAYS
+// =============================================================================
+
+interface LiveOBChartProps {
+  asset: Asset;
+  feed: FeedState;
+  ob: OBAnalysis;
+  config: BankOBConfig;
+  activeSignals: Signal[];
+}
+
+const LiveOBChart: React.FC<LiveOBChartProps> = ({
+  asset,
+  feed,
+  ob,
+  config,
+  activeSignals,
+}) => {
+  const isBTC = asset === 'BTC';
+  const accentColor = isBTC ? '#f97316' : '#eab308';
+  const accentSoft = isBTC ? 'rgba(249,115,22,0.18)' : 'rgba(234,179,8,0.18)';
+
+  const width = 620;
+  const height = 240;
+  const padL = 10;
+  const padR = 76;
+  const padT = 16;
+  const padB = 22;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+
+  const history = feed.history;
+
+  const { minP, maxP } = useMemo(() => {
+    const vals: number[] = [];
+    history.forEach((h) => {
+      vals.push(h.low, h.high);
+    });
+    if (config.displayStructuralZones) {
+      ob.zones.slice(0, 6).forEach((z) => {
+        vals.push(z.top, z.bottom);
+      });
+    }
+    activeSignals.forEach((s) => {
+      vals.push(s.entry, s.slActive);
+    });
+    if (vals.length === 0) return { minP: 0, maxP: 1 };
+    const lo = Math.min(...vals);
+    const hi = Math.max(...vals);
+    const pad = Math.max((hi - lo) * 0.12, (hi || 1) * 0.00025);
+    return { minP: lo - pad, maxP: hi + pad };
+  }, [history, ob.zones, config.displayStructuralZones, activeSignals]);
+
+  const toY = (p: number) => {
+    const ratio = (p - minP) / Math.max(maxP - minP, 0.0001);
+    return padT + plotH - ratio * plotH;
+  };
+
+  const toX = (i: number) => {
+    if (history.length <= 1) return padL + plotW / 2;
+    return padL + (i / Math.max(MAX_HISTORY_POINTS - 1, history.length - 1)) * plotW;
+  };
+
+  const linePath = history
+    .map((h, i) => `${i === 0 ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toY(h.price).toFixed(1)}`)
+    .join(' ');
+
+  const areaPath =
+    history.length > 1
+      ? `${linePath} L ${toX(history.length - 1).toFixed(1)} ${(padT + plotH).toFixed(1)} L ${toX(0).toFixed(1)} ${(padT + plotH).toFixed(1)} Z`
+      : '';
+
+  const gradId = `grad-${asset}`;
+
+  // Y-axis ticks (5 ticks)
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => minP + t * (maxP - minP));
+
+  const lastPoint = history[history.length - 1];
+
+  return (
+    <div className="rounded-xl bg-[#0e1526] border border-slate-800/90 p-3.5 sm:p-4 flex flex-col gap-3">
+      {/* Chart Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <div
+            className={`w-2.5 h-2.5 rounded-full ${
+              feed.status === 'LIVE'
+                ? isBTC
+                  ? 'bg-orange-400 animate-pulse'
+                  : 'bg-yellow-400 animate-pulse'
+                : 'bg-rose-500'
+            }`}
+          />
+          <div>
+            <h2 className="text-sm sm:text-base font-bold tracking-tight flex items-center gap-2">
+              <span className={isBTC ? 'text-orange-400' : 'text-yellow-400'}>
+                {isBTC ? 'BTC / USD' : 'GOLD XAU / USD'}
+              </span>
+              <span className="text-[11px] font-medium text-slate-400 px-1.5 py-0.5 rounded bg-slate-800/80">
+                {history.length}/{MAX_HISTORY_POINTS} titik
+              </span>
+            </h2>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 text-[11px] text-slate-400">
+          <span
+            className={`px-2 py-0.5 rounded font-semibold ${
+              ob.htfBias === 'BULLISH'
+                ? 'bg-sky-500/15 text-sky-300'
+                : ob.htfBias === 'BEARISH'
+                  ? 'bg-rose-500/15 text-rose-300'
+                  : 'bg-slate-800 text-slate-300'
+            }`}
+          >
+            HTF {config.htfResolution === '4 hours' ? '4H' : config.htfResolution === '1 hour' ? '1H' : '1D'}:{' '}
+            {ob.htfBias}
+          </span>
+          <span className="hidden sm:inline text-slate-500">
+            Bank OB • {ob.zones.length} Zon
+          </span>
+        </div>
+      </div>
+
+      {/* Chart Canvas */}
+      <div className="relative w-full overflow-hidden rounded-lg bg-[#090f1d] border border-slate-800/70">
+        {history.length === 0 ? (
+          <div className="h-[220px] flex flex-col items-center justify-center text-slate-500 gap-2 text-xs">
+            <RefreshCw className="w-5 h-5 animate-spin text-slate-600" />
+            <span>Menunggu feed live {asset}... (Tiada harga rekaan)</span>
+          </div>
+        ) : (
+          <svg
+            viewBox={`0 0 ${width} ${height}`}
+            className="w-full h-[215px] sm:h-[235px] block"
+            preserveAspectRatio="none"
+          >
+            <defs>
+              <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={accentColor} stopOpacity="0.28" />
+                <stop offset="100%" stopColor={accentColor} stopOpacity="0.01" />
+              </linearGradient>
+            </defs>
+
+            {/* Horizontal subtle grid lines */}
+            {yTicks.map((val, idx) => {
+              const y = toY(val);
+              return (
+                <g key={idx}>
+                  <line
+                    x1={padL}
+                    x2={width - padR}
+                    y1={y}
+                    y2={y}
+                    stroke="#1e293b"
+                    strokeDasharray="2 4"
+                    strokeWidth="0.8"
+                  />
+                  <text
+                    x={width - padR + 6}
+                    y={y + 3.5}
+                    fill="#64748b"
+                    fontSize="9.5"
+                    fontFamily="JetBrains Mono, monospace"
+                  >
+                    {fmtPrice(asset, val)}
+                  </text>
+                </g>
+              );
+            })}
+
+            {/* HTF MTF Projection Zones */}
+            {config.enableMTFProjections &&
+              ob.htfZones.map((z) => {
+                const yTop = toY(z.top);
+                const yBot = toY(z.bottom);
+                const h = Math.max(2, yBot - yTop);
+                const fill =
+                  z.kind === 'BUY'
+                    ? hexToRgba(config.htfDemandFill, 0.1)
+                    : hexToRgba(config.htfSupplyFill, 0.1);
+                const stroke =
+                  z.kind === 'BUY'
+                    ? hexToRgba(config.htfDemandFill, 0.45)
+                    : hexToRgba(config.htfSupplyFill, 0.45);
+                return (
+                  <g key={z.id}>
+                    <rect
+                      x={padL}
+                      y={yTop}
+                      width={plotW}
+                      height={h}
+                      fill={fill}
+                      stroke={stroke}
+                      strokeWidth="0.7"
+                      strokeDasharray="5 3"
+                    />
+                    <text
+                      x={padL + 4}
+                      y={z.kind === 'BUY' ? yBot - 3 : yTop + 9}
+                      fill={z.kind === 'BUY' ? '#7dd3fc' : '#fda4af'}
+                      fontSize="8.5"
+                      fontFamily="Inter, sans-serif"
+                      fontWeight="600"
+                    >
+                      HTF {z.kind === 'BUY' ? 'Demand' : 'Supply'}
+                    </text>
+                  </g>
+                );
+              })}
+
+            {/* Bank OB Symmetric Structural Zones */}
+            {config.displayStructuralZones &&
+              ob.zones.map((z) => {
+                const yTop = toY(z.top);
+                const yBot = toY(z.bottom);
+                const yMid = toY(z.midpoint);
+                const h = Math.max(3, yBot - yTop);
+                const fillHex = z.tested
+                  ? config.testedZoneFill
+                  : z.kind === 'BUY'
+                    ? config.demandZoneFill
+                    : config.supplyZoneFill;
+                const fill = hexToRgba(fillHex, z.tested ? 0.14 : 0.22);
+                const stroke = hexToRgba(fillHex, z.tested ? 0.45 : 0.8);
+                return (
+                  <g key={z.id}>
+                    <rect
+                      x={padL}
+                      y={yTop}
+                      width={plotW}
+                      height={h}
+                      fill={fill}
+                      stroke={stroke}
+                      strokeWidth="0.9"
+                    />
+                    {config.showZoneMidpoint && (
+                      <line
+                        x1={padL}
+                        x2={width - padR}
+                        y1={yMid}
+                        y2={yMid}
+                        stroke={stroke}
+                        strokeWidth="0.8"
+                        strokeDasharray="4 3"
+                      />
+                    )}
+                    <text
+                      x={width - padR - 4}
+                      y={yTop + Math.min(10, h - 1)}
+                      textAnchor="end"
+                      fill={z.tested ? '#cbd5e1' : z.kind === 'BUY' ? '#38bdf8' : '#fb7185'}
+                      fontSize="8.2"
+                      fontWeight="600"
+                    >
+                      {z.tested
+                        ? `Tested ${z.kind === 'BUY' ? 'Buy' : 'Sell'}`
+                        : `${z.kind === 'BUY' ? 'Buy' : 'Sell'} Zone`}
+                    </text>
+                  </g>
+                );
+              })}
+
+            {/* Bank OB Horizontal Levels */}
+            {config.displayHorizontalLevels &&
+              ob.levels.map((lvl) => {
+                const y = toY(lvl.price);
+                const color = lvl.tested
+                  ? config.testedLevelGray
+                  : lvl.kind === 'BULLISH'
+                    ? config.bullishLevelAccent
+                    : config.bearishLevelAccent;
+                return (
+                  <line
+                    key={lvl.id}
+                    x1={padL + plotW * 0.12}
+                    x2={width - padR}
+                    y1={y}
+                    y2={y}
+                    stroke={color}
+                    strokeOpacity={lvl.tested ? 0.38 : 0.65}
+                    strokeWidth={lvl.tested ? '0.8' : '1.1'}
+                  />
+                );
+              })}
+
+            {/* Active Signal Entry & SL Lines */}
+            {activeSignals.map((sig) => (
+              <g key={sig.id}>
+                <line
+                  x1={padL}
+                  x2={width - padR}
+                  y1={toY(sig.entry)}
+                  y2={toY(sig.entry)}
+                  stroke={sig.direction === 'BUY' ? '#22c55e' : '#ef4444'}
+                  strokeWidth="1"
+                  strokeDasharray="2 2"
+                />
+                <line
+                  x1={padL}
+                  x2={width - padR}
+                  y1={toY(sig.slActive)}
+                  y2={toY(sig.slActive)}
+                  stroke="#f43f5e"
+                  strokeWidth="0.9"
+                  strokeDasharray="3 3"
+                  strokeOpacity="0.7"
+                />
+              </g>
+            ))}
+
+            {/* Area & Price Line */}
+            {areaPath && <path d={areaPath} fill={`url(#${gradId})`} />}
+            {linePath && (
+              <path
+                d={linePath}
+                fill="none"
+                stroke={accentColor}
+                strokeWidth="2.1"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+            )}
+
+            {/* Micro High/Low Wicks (visual clue for Wick vs Body OB) */}
+            {history.map((h, i) => {
+              const x = toX(i);
+              return (
+                <g key={h.time}>
+                  <line
+                    x1={x}
+                    x2={x}
+                    y1={toY(h.high)}
+                    y2={toY(h.low)}
+                    stroke={accentColor}
+                    strokeOpacity="0.35"
+                    strokeWidth="1.2"
+                  />
+                  <circle cx={x} cy={toY(h.price)} r="1.9" fill={accentColor} />
+                </g>
+              );
+            })}
+
+            {/* Live Price Tag */}
+            {lastPoint && (
+              <g>
+                <line
+                  x1={padL}
+                  x2={width - padR}
+                  y1={toY(lastPoint.price)}
+                  y2={toY(lastPoint.price)}
+                  stroke={accentColor}
+                  strokeWidth="0.9"
+                  strokeDasharray="2 2"
+                  strokeOpacity="0.75"
+                />
+                <rect
+                  x={width - padR + 2}
+                  y={toY(lastPoint.price) - 9}
+                  width={padR - 4}
+                  height={18}
+                  rx="4"
+                  fill={feed.status === 'LIVE' ? accentColor : '#e11d48'}
+                />
+                <text
+                  x={width - padR + 6}
+                  y={toY(lastPoint.price) + 3.5}
+                  fill="#090d16"
+                  fontSize="9.5"
+                  fontWeight="700"
+                  fontFamily="JetBrains Mono, monospace"
+                >
+                  {fmtPrice(asset, lastPoint.price)}
+                </text>
+              </g>
+            )}
+
+            {/* Bottom note */}
+            <text x={padL + 2} y={height - 6} fill="#475569" fontSize="9">
+              {feed.status === 'OFFLINE'
+                ? 'OFFLINE - HARGA BEKU'
+                : `Bank OB: ${config.zoneImbalanceSource} • Midpoint ${config.showZoneMidpoint ? 'ON' : 'OFF'}`}
+            </text>
+          </svg>
+        )}
+      </div>
+
+      {/* Bank OB Zone Telemetry Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+        <div
+          className="rounded-lg px-2.5 py-1.5 border border-sky-500/25"
+          style={{ backgroundColor: accentSoft.replace('0.18', '0.03') }}
+        >
+          <div className="text-sky-400 font-semibold">Buy Zone (Demand)</div>
+          <div className="font-mono-num text-slate-200 mt-0.5 truncate">
+            {ob.nearestBuyZone
+              ? `${fmtPrice(asset, ob.nearestBuyZone.bottom)} – ${fmtPrice(asset, ob.nearestBuyZone.top)}`
+              : '—'}
+          </div>
+          {ob.nearestBuyZone && config.showZoneMidpoint && (
+            <div className="text-[10px] text-slate-400 font-mono-num">
+              Mid: {fmtPrice(asset, ob.nearestBuyZone.midpoint)}
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-lg px-2.5 py-1.5 bg-rose-500/5 border border-rose-500/25">
+          <div className="text-rose-400 font-semibold">Sell Zone (Supply)</div>
+          <div className="font-mono-num text-slate-200 mt-0.5 truncate">
+            {ob.nearestSellZone
+              ? `${fmtPrice(asset, ob.nearestSellZone.bottom)} – ${fmtPrice(asset, ob.nearestSellZone.top)}`
+              : '—'}
+          </div>
+          {ob.nearestSellZone && config.showZoneMidpoint && (
+            <div className="text-[10px] text-slate-400 font-mono-num">
+              Mid: {fmtPrice(asset, ob.nearestSellZone.midpoint)}
+            </div>
+          )}
+        </div>
+
+        <div className="col-span-2 sm:col-span-1 rounded-lg px-2.5 py-1.5 bg-slate-900/80 border border-slate-800">
+          <div className="text-slate-400 font-semibold">Tahap Mendatar</div>
+          <div className="text-slate-200 mt-0.5 flex items-center justify-between">
+            <span className="font-mono-num">
+              {ob.levels.length}/{config.maxKeptLevels}
+            </span>
+            <span className="text-[10px] text-emerald-400 font-semibold">
+              {ob.zones.filter((z) => !z.tested).length} Fresh OB
+            </span>
+          </div>
+          <div className="text-[10px] text-slate-500">
+            Erase Midpoint: {config.eraseZoneOnMidpointViolation ? 'ON' : 'OFF'}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// =============================================================================
+// MAIN APP
+// =============================================================================
+
+export default function App() {
+  const [btcFeed, setBtcFeed] = useState<FeedState>({
+    price: null,
+    prevPrice: null,
+    source: '—',
+    status: 'INIT',
+    lastUpdated: null,
+    errorMsg: '',
+    history: [],
+  });
+
+  const [goldFeed, setGoldFeed] = useState<FeedState>({
+    price: null,
+    prevPrice: null,
+    source: '—',
+    status: 'INIT',
+    lastUpdated: null,
+    errorMsg: '',
+    history: [],
+  });
+
+  const [obConfig, setObConfig] = useState<BankOBConfig>(DEFAULT_OB_CONFIG);
+  const [showOBModal, setShowOBModal] = useState(false);
+  const [slMode, setSlMode] = useState<SLMode>('OB_NIPIS');
+
+  const [signals, setSignals] = useState<Signal[]>([]);
+  const [journal, setJournal] = useState<JournalEntry[]>([]);
+  const [autoScan, setAutoScan] = useState<boolean>(true);
+  const [lastScanTime, setLastScanTime] = useState<number | null>(null);
+  const [scanNote, setScanNote] = useState<string>('Menunggu sekurang-kurangnya 8 titik harga live...');
+  const [nowTick, setNowTick] = useState<number>(Date.now());
+  const [perfFilter, setPerfFilter] = useState<string>('Semua');
+
+  // Pending 2x confirmation tracker per asset-TF
+  const confirmRef = useRef<Record<string, PendingConfirm>>({});
+  // Latest refs for polling interval without re-creating timers
+  const btcFeedRef = useRef(btcFeed);
+  const goldFeedRef = useRef(goldFeed);
+  const obConfigRef = useRef(obConfig);
+  const slModeRef = useRef(slMode);
+
+  useEffect(() => {
+    btcFeedRef.current = btcFeed;
+  }, [btcFeed]);
+  useEffect(() => {
+    goldFeedRef.current = goldFeed;
+  }, [goldFeed]);
+  useEffect(() => {
+    obConfigRef.current = obConfig;
+  }, [obConfig]);
+  useEffect(() => {
+    slModeRef.current = slMode;
+  }, [slMode]);
+
+  // Bank OB live analysis for both assets
+  const btcOB = useMemo(() => analyzeBankOB(btcFeed.history, obConfig), [btcFeed.history, obConfig]);
+  const goldOB = useMemo(() => analyzeBankOB(goldFeed.history, obConfig), [goldFeed.history, obConfig]);
+
+  // 1-second UI clock for expiry countdowns
+  useEffect(() => {
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Poll live prices every 3 seconds
+  useEffect(() => {
+    let mounted = true;
+
+    const appendPoint = (prev: FeedState, price: number, now: number): PricePoint[] => {
+      const open = prev.price ?? price;
+      const microSpread = Math.abs(price - open);
+      const pad = Math.max(microSpread * 0.25, price * 0.00008);
+      const point: PricePoint = {
+        price,
+        open,
+        close: price,
+        high: Math.max(open, price) + pad,
+        low: Math.min(open, price) - pad,
+        time: now,
+      };
+      return [...prev.history, point].slice(-MAX_HISTORY_POINTS);
+    };
+
+    const pollOnce = async () => {
+      const now = Date.now();
+
+      // Fetch BTC
+      try {
+        const res = await fetchLiveBTC();
+        if (!mounted) return;
+        setBtcFeed((prev) => ({
+          price: res.price,
+          prevPrice: prev.price,
+          source: res.source,
+          status: 'LIVE',
+          lastUpdated: now,
+          errorMsg: '',
+          history: appendPoint(prev, res.price, now),
+        }));
+      } catch (err) {
+        if (!mounted) return;
+        setBtcFeed((prev) => ({
+          ...prev,
+          status: 'OFFLINE',
+          errorMsg: err instanceof Error ? err.message : 'Feed BTC gagal',
+        }));
+      }
+
+      // Fetch GOLD XAU
+      try {
+        const res = await fetchLiveGOLD();
+        if (!mounted) return;
+        setGoldFeed((prev) => ({
+          price: res.price,
+          prevPrice: prev.price,
+          source: res.source,
+          status: 'LIVE',
+          lastUpdated: now,
+          errorMsg: '',
+          history: appendPoint(prev, res.price, now),
+        }));
+      } catch (err) {
+        if (!mounted) return;
+        setGoldFeed((prev) => ({
+          ...prev,
+          status: 'OFFLINE',
+          errorMsg: err instanceof Error ? err.message : 'Feed GOLD gagal',
+        }));
+      }
+    };
+
+    pollOnce();
+    const interval = setInterval(pollOnce, POLL_INTERVAL_MS);
+    return () => {
+      mounted = false;
+      clearInterval(interval);
+    };
+  }, []);
+
+  // Monitor active signals for TP HIT, SL HIT, EXPIRED, and Bank OB midpoint violations
+  useEffect(() => {
+    const now = Date.now();
+    setSignals((prevSignals) => {
+      if (prevSignals.length === 0) return prevSignals;
+      const remaining: Signal[] = [];
+      const closedEntries: JournalEntry[] = [];
+
+      for (const sig of prevSignals) {
+        const feed = sig.asset === 'BTC' ? btcFeed : goldFeed;
+        const currentPrice = feed.price;
+
+        // If feed is OFFLINE or no price yet, freeze signal checks (no fake closes)
+        if (feed.status !== 'LIVE' || currentPrice === null) {
+          remaining.push(sig);
+          continue;
+        }
+
+        const hitTP = sig.direction === 'BUY' ? currentPrice >= sig.tpActive : currentPrice <= sig.tpActive;
+        const hitSL = sig.direction === 'BUY' ? currentPrice <= sig.slActive : currentPrice >= sig.slActive;
+        const expired = now >= sig.expiresAt;
+
+        // Bank OB midpoint / close violation check for sharper minimal loss warnings
+        let midpointBreached = sig.obMidpointBreached;
+        let invalidated = sig.obInvalidated;
+        if (sig.obZoneMidpoint !== null) {
+          midpointBreached =
+            sig.direction === 'BUY'
+              ? currentPrice < sig.obZoneMidpoint
+              : currentPrice > sig.obZoneMidpoint;
+        }
+        if (sig.obZoneBottom !== null && sig.obZoneTop !== null) {
+          invalidated =
+            sig.direction === 'BUY'
+              ? currentPrice < sig.obZoneBottom
+              : currentPrice > sig.obZoneTop;
+        }
+
+        if (hitTP || hitSL || expired) {
+          const status: TradeStatus = hitTP ? 'TP HIT' : hitSL ? 'SL HIT' : 'EXPIRED';
+          const closePrice = hitTP ? sig.tpActive : hitSL ? sig.slActive : currentPrice;
+          const pnlPts = sig.direction === 'BUY' ? closePrice - sig.entry : sig.entry - closePrice;
+          closedEntries.push({
+            id: `jrn-${sig.id}`,
+            asset: sig.asset,
+            tf: sig.tf,
+            direction: sig.direction,
+            signalType: sig.signalType,
+            score: sig.score,
+            entry: sig.entry,
+            close: closePrice,
+            sl: sig.slActive,
+            tp: sig.tpActive,
+            pnlPts,
+            status,
+            slMode: sig.slModeUsed,
+            obContext: sig.obContext,
+            openedAt: sig.createdAt,
+            closedAt: now,
+          });
+        } else {
+          remaining.push({
+            ...sig,
+            obMidpointBreached: midpointBreached,
+            obInvalidated: invalidated,
+          });
+        }
+      }
+
+      if (closedEntries.length > 0) {
+        setJournal((jPrev) => [...closedEntries, ...jPrev]);
+      }
+
+      return remaining;
+    });
+  }, [btcFeed.price, btcFeed.status, goldFeed.price, goldFeed.status, nowTick]);
+
+  // Manual CUT action
+  const handleManualCut = useCallback((sigId: string) => {
+    const now = Date.now();
+    setSignals((prev) => {
+      const target = prev.find((s) => s.id === sigId);
+      if (!target) return prev;
+      const feed = target.asset === 'BTC' ? btcFeedRef.current : goldFeedRef.current;
+      const closePrice = feed.price ?? target.entry;
+      const pnlPts = target.direction === 'BUY' ? closePrice - target.entry : target.entry - closePrice;
+
+      setJournal((jPrev) => [
+        {
+          id: `jrn-${target.id}`,
+          asset: target.asset,
+          tf: target.tf,
+          direction: target.direction,
+          signalType: target.signalType,
+          score: target.score,
+          entry: target.entry,
+          close: closePrice,
+          sl: target.slActive,
+          tp: target.tpActive,
+          pnlPts,
+          status: 'CUT MANUAL',
+          slMode: target.slModeUsed,
+          obContext: target.obContext,
+          openedAt: target.createdAt,
+          closedAt: now,
+        },
+        ...jPrev,
+      ]);
+
+      return prev.filter((s) => s.id !== sigId);
+    });
+  }, []);
+
+  // Manual BIAR action (acknowledges holding current position)
+  const handleHold = useCallback((sigId: string) => {
+    setSignals((prev) =>
+      prev.map((s) => (s.id === sigId ? { ...s, holdAcknowledged: true } : s))
+    );
+  }, []);
+
+  // SCAN SEMUA TF (BTC + GOLD x M5, M15, H1)
+  const runScanAllTF = useCallback(() => {
+    const now = Date.now();
+    setLastScanTime(now);
+
+    const bFeed = btcFeedRef.current;
+    const gFeed = goldFeedRef.current;
+    const cfg = obConfigRef.current;
+    const mode = slModeRef.current;
+
+    if (bFeed.status !== 'LIVE' && gFeed.status !== 'LIVE') {
+      setScanNote('OFFLINE - HARGA BEKU: Scan dihentikan, tiada signal baru dijana.');
+      return;
+    }
+
+    const candidates: Signal[] = [];
+    const assets: Array<{ asset: Asset; feed: FeedState }> = [
+      { asset: 'BTC', feed: bFeed },
+      { asset: 'GOLD', feed: gFeed },
+    ];
+
+    let waitingHistory = 0;
+    let confirming = 0;
+
+    for (const { asset, feed } of assets) {
+      // Never emit signals if asset feed is offline
+      if (feed.status !== 'LIVE' || feed.price === null) continue;
+      // History requirement: minimum 8 points
+      if (feed.history.length < MIN_HISTORY_FOR_SIGNAL) {
+        waitingHistory += 1;
+        continue;
+      }
+
+      const ob = analyzeBankOB(feed.history, cfg);
+
+      for (const tf of TIMEFRAMES) {
+        const key = `${asset}-${tf}`;
+        const trend = computeTrendForTF(feed.history, tf);
+        if (!trend) continue;
+
+        const prevConf = confirmRef.current[key];
+        let newCount = 1;
+        if (prevConf && prevConf.direction === trend.direction) {
+          newCount = Math.min(2, prevConf.count + 1);
+        }
+        confirmRef.current[key] = {
+          direction: trend.direction,
+          count: newCount,
+          lastScanAt: now,
+        };
+
+        if (newCount >= 2) {
+          candidates.push(
+            buildSignalCandidate(
+              asset,
+              tf,
+              trend.direction,
+              trend.signalType,
+              trend.momentum,
+              feed.price,
+              ob,
+              mode,
+              now
+            )
+          );
+        } else {
+          confirming += 1;
+        }
+      }
+    }
+
+    let addedCount = 0;
+    setSignals((prev) => {
+      const next = [...prev];
+      const existingKeys = new Set(prev.map((s) => `${s.asset}-${s.tf}`));
+
+      // Highest score first, max 6 active, 1 best per asset+TF, no duplicates
+      const sorted = candidates.sort((a, b) => b.score - a.score);
+      for (const cand of sorted) {
+        if (next.length >= MAX_ACTIVE_SIGNALS) break;
+        const key = `${cand.asset}-${cand.tf}`;
+        if (existingKeys.has(key)) continue;
+        next.push(cand);
+        existingKeys.add(key);
+        addedCount += 1;
+      }
+      return next;
+    });
+
+    if (addedCount > 0) {
+      setScanNote(`Berjaya! ${addedCount} signal baru CONFIRMED 2X ditambah.`);
+    } else if (waitingHistory > 0 && confirming === 0) {
+      setScanNote(
+        `Mengumpul sejarah live (${Math.min(bFeed.history.length, gFeed.history.length)}/${MIN_HISTORY_FOR_SIGNAL} titik minimum)...`
+      );
+    } else if (confirming > 0) {
+      setScanNote(`Trend 1/2 dikesan pada ${confirming} TF — tekan SCAN sekali lagi atau tunggu Auto Scan.`);
+    } else {
+      setScanNote('Semua slot aktif telah dipenuhi atau tiada setup duplicate dibenarkan.');
+    }
+  }, []);
+
+  // Auto-scan loop every 6 seconds when enabled
+  useEffect(() => {
+    if (!autoScan) return;
+    const id = setInterval(() => {
+      runScanAllTF();
+    }, 6000);
+    return () => clearInterval(id);
+  }, [autoScan, runScanAllTF]);
+
+  // Compute CADANGAN AI for any active signal
+  const getAIAdvice = (sig: Signal, currentPrice: number | null): {
+    label: AIAdvice;
+    lossPct: number;
+    pnlPts: number;
+    reason: string;
+  } => {
+    if (currentPrice === null) {
+      return { label: 'BIAR DULU', lossPct: 0, pnlPts: 0, reason: 'Harga beku' };
+    }
+    const pnlPts = sig.direction === 'BUY' ? currentPrice - sig.entry : sig.entry - currentPrice;
+    const slDistance = Math.max(Math.abs(sig.entry - sig.slActive), 0.0001);
+    const lossPct = pnlPts < 0 ? Math.min(100, (Math.abs(pnlPts) / slDistance) * 100) : 0;
+
+    // Bank OB Violation sharply accelerates cut advice for minimal loss!
+    if (sig.obInvalidated && obConfig.eraseZoneOnCloseViolation) {
+      return {
+        label: 'CUT SEKARANG',
+        lossPct,
+        pnlPts,
+        reason: 'OB Close Violation — zon terbatal!',
+      };
+    }
+    if (sig.obMidpointBreached && obConfig.eraseZoneOnMidpointViolation) {
+      if (lossPct >= 45) {
+        return {
+          label: 'CUT SEKARANG',
+          lossPct,
+          pnlPts,
+          reason: 'Midpoint OB pecah + rugi melebihi 45%',
+        };
+      }
+      return {
+        label: 'BERSEDIA CUT',
+        lossPct,
+        pnlPts,
+        reason: 'Midpoint OB ditembusi — pantau rapat',
+      };
+    }
+
+    if (lossPct >= 70) {
+      return {
+        label: 'CUT SEKARANG',
+        lossPct,
+        pnlPts,
+        reason: `Rugi ${lossPct.toFixed(0)}% ke SL`,
+      };
+    }
+    if (lossPct >= 40) {
+      return {
+        label: 'BERSEDIA CUT',
+        lossPct,
+        pnlPts,
+        reason: `Rugi ${lossPct.toFixed(0)}% menghampiri SL`,
+      };
+    }
+    return {
+      label: 'BIAR DULU',
+      lossPct,
+      pnlPts,
+      reason: pnlPts >= 0 ? 'Dalam zon untung' : `Rugi terkawal (${lossPct.toFixed(0)}%)`,
+    };
+  };
+
+  // Performance metrics grouped by filter
+  const perfTabs = ['Semua', 'BTC', 'GOLD', 'M5', 'M15', 'H1', 'Pullback', 'DIRECT', 'RSS'];
+  const filteredJournal = useMemo(() => {
+    if (perfFilter === 'Semua') return journal;
+    if (perfFilter === 'BTC' || perfFilter === 'GOLD') {
+      return journal.filter((j) => j.asset === perfFilter);
+    }
+    if (perfFilter === 'M5' || perfFilter === 'M15' || perfFilter === 'H1') {
+      return journal.filter((j) => j.tf === perfFilter);
+    }
+    return journal.filter((j) => j.signalType === perfFilter);
+  }, [journal, perfFilter]);
+
+  const perfStats = useMemo(() => {
+    const total = filteredJournal.length;
+    const wins = filteredJournal.filter((j) => j.pnlPts > 0).length;
+    const losses = filteredJournal.filter((j) => j.pnlPts < 0).length;
+    const tpHits = filteredJournal.filter((j) => j.status === 'TP HIT').length;
+    const slHits = filteredJournal.filter((j) => j.status === 'SL HIT').length;
+    const cuts = filteredJournal.filter((j) => j.status === 'CUT MANUAL').length;
+    const totalPnl = filteredJournal.reduce((sum, j) => sum + j.pnlPts, 0);
+    const winRate = total > 0 ? Math.round((wins / total) * 100) : 0;
+    return { total, wins, losses, tpHits, slHits, cuts, totalPnl, winRate };
+  }, [filteredJournal]);
+
+  const anyOffline = btcFeed.status === 'OFFLINE' || goldFeed.status === 'OFFLINE';
+  const allLive = btcFeed.status === 'LIVE' && goldFeed.status === 'LIVE';
+
+  const renderSignalCard = (asset: Asset, tf: Timeframe) => {
+    const isBTC = asset === 'BTC';
+    const feed = isBTC ? btcFeed : goldFeed;
+    const ob = isBTC ? btcOB : goldOB;
+    const sig = signals.find((s) => s.asset === asset && s.tf === tf);
+    const confirmState = confirmRef.current[`${asset}-${tf}`];
+
+    if (!sig) {
+      return (
+        <div
+          key={`${asset}-${tf}`}
+          className={`rounded-xl border border-dashed p-3.5 bg-[#0c1322]/70 flex flex-col gap-2 ${
+            isBTC ? 'border-orange-500/25' : 'border-yellow-500/25'
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span
+              className={`text-xs font-extrabold px-2 py-0.5 rounded ${
+                isBTC
+                  ? 'bg-orange-500/15 text-orange-300'
+                  : 'bg-yellow-500/15 text-yellow-300'
+              }`}
+            >
+              {tf}
+            </span>
+            <span className="text-[11px] text-slate-400 font-medium">
+              SL Asas: {SL_DISTANCES[asset][tf]} • Exp: {EXPIRY_MINUTES[tf]}m
+            </span>
+          </div>
+          <div className="text-xs text-slate-400 flex items-center justify-between gap-2 pt-1">
+            <span>
+              {feed.status === 'OFFLINE'
+                ? 'OFFLINE - HARGA BEKU'
+                : feed.history.length < MIN_HISTORY_FOR_SIGNAL
+                  ? `Kumpul sejarah live (${feed.history.length}/${MIN_HISTORY_FOR_SIGNAL})`
+                  : confirmState
+                    ? `Menunggu Confirm 2X (${confirmState.count}/2 • ${confirmState.direction})`
+                    : 'Sedia untuk scan trend...'}
+            </span>
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+              {ob.zones.filter((z) => !z.tested).length} Fresh OB
+            </span>
+          </div>
+        </div>
+      );
+    }
+
+    const advice = getAIAdvice(sig, feed.price);
+    const isBuy = sig.direction === 'BUY';
+
+    const adviceColor =
+      advice.label === 'CUT SEKARANG'
+        ? 'bg-rose-600/25 border-rose-500 text-rose-300'
+        : advice.label === 'BERSEDIA CUT'
+          ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+          : 'bg-emerald-500/15 border-emerald-500/60 text-emerald-300';
+
+    return (
+      <div
+        key={sig.id}
+        className={`rounded-xl border p-3.5 sm:p-4 bg-[#0f1729] flex flex-col gap-3 shadow-lg transition-all ${
+          isBTC ? 'border-orange-500/45' : 'border-yellow-500/45'
+        }`}
+      >
+        {/* Top Row */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span
+              className={`text-xs font-extrabold px-2 py-0.5 rounded ${
+                isBTC ? 'bg-orange-500 text-slate-950' : 'bg-yellow-400 text-slate-950'
+              }`}
+            >
+              {sig.tf}
+            </span>
+            <span
+              className={`text-xs font-extrabold px-2 py-0.5 rounded flex items-center gap-1 ${
+                isBuy ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
+              }`}
+            >
+              {isBuy ? <TrendingUp className="w-3.5 h-3.5" /> : <TrendingDown className="w-3.5 h-3.5" />}
+              {sig.direction}
+            </span>
+            <span className="text-xs font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-100 font-mono-num">
+              {sig.score}%
+            </span>
+            <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-sky-500/15 text-sky-300">
+              {sig.signalType}
+            </span>
+          </div>
+          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 flex items-center gap-1">
+            <CheckCircle2 className="w-3 h-3" />
+            CONFIRMED 2X
+          </span>
+        </div>
+
+        {/* Prices Grid */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+          <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2">
+            <div className="text-[10px] text-slate-400 uppercase font-semibold">Entry</div>
+            <div className="font-mono-num font-bold text-slate-100 mt-0.5">
+              {fmtPrice(asset, sig.entry)}
+            </div>
+          </div>
+          <div className="rounded-lg bg-slate-900/90 border border-rose-500/30 p-2">
+            <div className="text-[10px] text-rose-400 uppercase font-semibold">
+              SL {sig.slModeUsed === 'OB_NIPIS' ? 'Nipis OB' : 'Std'}
+            </div>
+            <div className="font-mono-num font-bold text-rose-300 mt-0.5">
+              {fmtPrice(asset, sig.slActive)}
+            </div>
+          </div>
+          <div className="rounded-lg bg-slate-900/90 border border-emerald-500/30 p-2">
+            <div className="text-[10px] text-emerald-400 uppercase font-semibold">TP</div>
+            <div className="font-mono-num font-bold text-emerald-300 mt-0.5">
+              {fmtPrice(asset, sig.tpActive)}
+            </div>
+          </div>
+          <div className="rounded-lg bg-slate-900/90 border border-slate-700 p-2">
+            <div className="text-[10px] text-slate-400 uppercase font-semibold">Now</div>
+            <div
+              className={`font-mono-num font-bold mt-0.5 ${
+                advice.pnlPts >= 0 ? 'text-emerald-300' : 'text-rose-300'
+              }`}
+            >
+              {fmtPrice(asset, feed.price)}
+            </div>
+          </div>
+        </div>
+
+        {/* Bank OB by Ariffin Confluence & SL Nipis Strip */}
+        <div className="rounded-lg bg-slate-900/80 border border-slate-800 px-2.5 py-2 text-[11px] flex flex-col gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <span className="font-semibold text-sky-300 flex items-center gap-1">
+              <Layers className="w-3.5 h-3.5" />
+              Bank OB: {sig.obContext}
+            </span>
+            {sig.riskSavedPct > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-semibold text-[10px]">
+                Jimat Risiko -{sig.riskSavedPct}%
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[10px] text-slate-400 font-mono-num">
+            <span>SL Std: {fmtPrice(asset, sig.slBase)}</span>
+            {sig.slNipis !== null && <span>SL OB: {fmtPrice(asset, sig.slNipis)}</span>}
+            {sig.obZoneMidpoint !== null && (
+              <span className={sig.obMidpointBreached ? 'text-rose-400 font-bold' : 'text-slate-300'}>
+                Mid OB: {fmtPrice(asset, sig.obZoneMidpoint)}
+                {sig.obMidpointBreached ? ' (PECAH)' : ''}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* PnL & Expiry Row */}
+        <div className="flex items-center justify-between text-xs px-0.5">
+          <div className="flex items-center gap-2">
+            <span className="text-slate-400">PnL Semasa:</span>
+            <span
+              className={`font-mono-num font-bold ${
+                advice.pnlPts >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              {fmtPts(asset, advice.pnlPts)} pts
+            </span>
+          </div>
+          <div className="flex items-center gap-1 text-slate-300 font-mono-num text-[11px]">
+            <Clock className="w-3.5 h-3.5 text-slate-400" />
+            <span>Exp: {fmtCountdown(sig.expiresAt, nowTick)}</span>
+          </div>
+        </div>
+
+        {/* Big CADANGAN AI Box */}
+        <div className={`rounded-xl border-2 p-2.5 text-center ${adviceColor}`}>
+          <div className="text-[10px] font-bold tracking-widest uppercase opacity-80">
+            CADANGAN AI
+          </div>
+          <div className="text-lg sm:text-xl font-black tracking-tight mt-0.5 flex items-center justify-center gap-2">
+            {advice.label === 'CUT SEKARANG' ? (
+              <ShieldAlert className="w-5 h-5" />
+            ) : advice.label === 'BERSEDIA CUT' ? (
+              <AlertTriangle className="w-5 h-5" />
+            ) : (
+              <ShieldCheck className="w-5 h-5" />
+            )}
+            {advice.label}
+          </div>
+          <div className="text-[11px] opacity-90 mt-0.5 font-medium">{advice.reason}</div>
+          {advice.lossPct > 0 && (
+            <div className="w-full h-1.5 bg-slate-900/70 rounded-full overflow-hidden mt-2">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  advice.lossPct >= 70
+                    ? 'bg-rose-500'
+                    : advice.lossPct >= 40
+                      ? 'bg-amber-400'
+                      : 'bg-emerald-400'
+                }`}
+                style={{ width: `${Math.min(100, advice.lossPct)}%` }}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Action Buttons */}
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            onClick={() => handleManualCut(sig.id)}
+            className="py-2 px-3 rounded-lg bg-rose-600 hover:bg-rose-500 active:scale-[0.98] text-white font-bold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <Square className="w-3.5 h-3.5 fill-current" />
+            CUT
+          </button>
+          <button
+            onClick={() => handleHold(sig.id)}
+            className={`py-2 px-3 rounded-lg font-bold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer ${
+              sig.holdAcknowledged
+                ? 'bg-emerald-600/30 border border-emerald-500/60 text-emerald-200'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700'
+            }`}
+          >
+            <Play className="w-3.5 h-3.5" />
+            {sig.holdAcknowledged ? 'BIAR (DITANDA)' : 'BIAR'}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-[#090d16] text-slate-100 pb-12">
+      <div className="max-w-7xl mx-auto px-3 sm:px-5 pt-4 flex flex-col gap-5">
+        {/* ================================================================ */}
+        {/* TOP BAR: FEED STATUS + LIVE PRICES BTC & GOLD                    */}
+        {/* ================================================================ */}
+        <header className="rounded-2xl bg-[#0e1526] border border-slate-800 p-4 flex flex-col gap-4 shadow-xl">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-orange-500 to-yellow-500 flex items-center justify-center shadow-lg">
+                <Activity className="w-5 h-5 text-slate-950 stroke-[2.5]" />
+              </div>
+              <div>
+                <h1 className="text-lg sm:text-xl font-extrabold tracking-tight text-white">
+                  AI TRADING ASSISTANT
+                </h1>
+                <p className="text-[11px] sm:text-xs text-slate-400">
+                  Live BTC &amp; GOLD XAU • Integrasi <span className="text-sky-400 font-semibold">Bank OB by Ariffin</span> (Setup Tajam &amp; SL Nipis)
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`px-3 py-1.5 rounded-full text-xs font-extrabold flex items-center gap-1.5 border ${
+                  anyOffline
+                    ? 'bg-rose-500/20 border-rose-500 text-rose-300'
+                    : allLive
+                      ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-300'
+                      : 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                }`}
+              >
+                {anyOffline ? (
+                  <>
+                    <WifiOff className="w-3.5 h-3.5" />
+                    OFFLINE - HARGA BEKU
+                  </>
+                ) : allLive ? (
+                  <>
+                    <Wifi className="w-3.5 h-3.5" />
+                    LIVE • 3s UPDATE
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    MENYAMBUNG...
+                  </>
+                )}
+              </span>
+
+              <button
+                onClick={() => setShowOBModal(true)}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
+                Bank OB Setting
+              </button>
+            </div>
+          </div>
+
+          {/* Live Price Ticker Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {/* BTC Live Price */}
+            <div className="rounded-xl bg-[#090f1d] border border-orange-500/35 px-4 py-3 flex items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-extrabold text-orange-400">BTC / USD</span>
+                  <span
+                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                      btcFeed.status === 'LIVE'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-rose-500/20 text-rose-300'
+                    }`}
+                  >
+                    {btcFeed.status === 'LIVE' ? 'LIVE' : btcFeed.status === 'OFFLINE' ? 'OFFLINE - HARGA BEKU' : 'INIT'}
+                  </span>
+                  <span className="text-[11px] text-slate-400">{btcFeed.source}</span>
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1 font-mono-num">
+                  Update: {fmtTime(btcFeed.lastUpdated)} • Sejarah: {btcFeed.history.length}/30
+                </div>
+              </div>
+              <div className="text-right">
+                <div className="text-2xl sm:text-3xl font-black font-mono-num text-white">
+                  {btcFeed.price !== null ? `$${fmtPrice('BTC', btcFeed.price)}` : '—'}
+                </div>
+                {btcFeed.price !== null && btcFeed.prevPrice !== null && (
+                  <div
+                    className={`text-[11px] font-mono-num font-semibold ${
+                      btcFeed.price >= btcFeed.prevPrice ? 'text-emerald-400' : 'text-rose-400'
+                    }`}
+                  >
+                    {btcFeed.price >= btcFeed.prevPrice ? '▲' : '▼'}{' '}
+                    {Math.abs(btcFeed.price - btcFeed.prevPrice).toFixed(2)}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* GOLD Live Price */}
+            <div className="rounded-xl bg-[#090f1d] border border-yellow-500/35 px-4 py-3 flex items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-extrabold text-yellow-400">GOLD XAU / USD</span>
+                  <span
+                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                      goldFeed.status === 'LIVE'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-rose-500/20 text-rose-300'
+                    }`}
+                  >
+                    {goldFeed.status === 'LIVE' ? 'LIVE' : goldFeed.status === 'OFFLINE' ? 'OFFLINE - HARGA BEKU' : 'INIT'}
+                  </span>
+                  <span className="text-[11px] text-slate-400">{goldFeed.source}</span>
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1 font-mono-num">
+                  Update: {fmtTime(goldFeed.lastUpdated)} • Sejarah: {goldFeed.history.length}/30
+                </div>
+              </div>
+              <div className="text-right">
+                <div className="text-2xl sm:text-3xl font-black font-mono-num text-white">
+                  {goldFeed.price !== null ? `$${fmtPrice('GOLD', goldFeed.price)}` : '—'}
+                </div>
+                {goldFeed.price !== null && goldFeed.prevPrice !== null && (
+                  <div
+                    className={`text-[11px] font-mono-num font-semibold ${
+                      goldFeed.price >= goldFeed.prevPrice ? 'text-emerald-400' : 'text-rose-400'
+                    }`}
+                  >
+                    {goldFeed.price >= goldFeed.prevPrice ? '▲' : '▼'}{' '}
+                    {Math.abs(goldFeed.price - goldFeed.prevPrice).toFixed(2)}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </header>
+
+        {/* ================================================================ */}
+        {/* MIDDLE: 2 LIVE CHARTS (BTC & GOLD) WITH BANK OB ZONES            */}
+        {/* ================================================================ */}
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <LiveOBChart
+            asset="BTC"
+            feed={btcFeed}
+            ob={btcOB}
+            config={obConfig}
+            activeSignals={signals.filter((s) => s.asset === 'BTC')}
+          />
+          <LiveOBChart
+            asset="GOLD"
+            feed={goldFeed}
+            ob={goldOB}
+            config={obConfig}
+            activeSignals={signals.filter((s) => s.asset === 'GOLD')}
+          />
+        </section>
+
+        {/* ================================================================ */}
+        {/* SCAN CONTROLS & SL MODE BAR                                      */}
+        {/* ================================================================ */}
+        <section className="rounded-xl bg-[#0e1526] border border-slate-800 p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={runScanAllTF}
+              className="px-4 py-2 rounded-lg bg-gradient-to-r from-orange-500 to-yellow-500 hover:brightness-110 active:scale-[0.98] text-slate-950 font-extrabold text-xs sm:text-sm flex items-center gap-2 shadow-md transition cursor-pointer"
+            >
+              <Target className="w-4 h-4" />
+              SCAN SEMUA TF
+            </button>
+
+            <button
+              onClick={() => setAutoScan((v) => !v)}
+              className={`px-3.5 py-2 rounded-lg font-bold text-xs sm:text-sm border transition flex items-center gap-1.5 cursor-pointer ${
+                autoScan
+                  ? 'bg-emerald-500/20 border-emerald-500/70 text-emerald-300'
+                  : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${autoScan ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`}
+              />
+              AUTO SCAN: {autoScan ? 'ON' : 'OFF'}
+            </button>
+
+            <button
+              onClick={() => setSlMode((m) => (m === 'OB_NIPIS' ? 'STANDARD' : 'OB_NIPIS'))}
+              className={`px-3 py-2 rounded-lg font-bold text-xs border transition flex items-center gap-1.5 cursor-pointer ${
+                slMode === 'OB_NIPIS'
+                  ? 'bg-sky-500/20 border-sky-400/70 text-sky-300'
+                  : 'bg-slate-800 border-slate-700 text-slate-300'
+              }`}
+              title="Tukar antara SL Nipis berasaskan zon Bank OB atau SL Standard"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              {slMode === 'OB_NIPIS' ? 'SL NIPIS (BANK OB)' : 'SL STANDARD'}
+            </button>
+          </div>
+
+          <div className="text-[11px] sm:text-xs text-slate-400 flex flex-col sm:items-end">
+            <span className="font-semibold text-slate-200">
+              Aktif: {signals.length}/{MAX_ACTIVE_SIGNALS} Signal • Imbasan terakhir: {fmtTime(lastScanTime)}
+            </span>
+            <span className="text-slate-400">{scanNote}</span>
+          </div>
+        </section>
+
+        {/* ================================================================ */}
+        {/* SIGNALS: 2 COLUMNS — LEFT BTC (ORANGE), RIGHT GOLD (YELLOW)      */}
+        {/* Each column ordered: M5 top, M15 middle, H1 bottom               */}
+        {/* ================================================================ */}
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Left Column: BTC (Orange) */}
+          <div className="rounded-2xl border border-orange-500/35 bg-[#0c1220] p-3.5 sm:p-4 flex flex-col gap-3">
+            <div className="flex items-center justify-between border-b border-orange-500/20 pb-2.5">
+              <div className="flex items-center gap-2">
+                <span className="w-3 h-3 rounded-full bg-orange-500" />
+                <h2 className="text-sm sm:text-base font-extrabold text-orange-400">
+                  BTC / USD SIGNALS
+                </h2>
+              </div>
+              <span className="text-[11px] text-slate-400 font-mono-num">
+                M5 350 • M15 560 • H1 1050
+              </span>
+            </div>
+            <div className="flex flex-col gap-3">
+              {TIMEFRAMES.map((tf) => renderSignalCard('BTC', tf))}
+            </div>
+          </div>
+
+          {/* Right Column: GOLD (Yellow) */}
+          <div className="rounded-2xl border border-yellow-500/35 bg-[#0c1220] p-3.5 sm:p-4 flex flex-col gap-3">
+            <div className="flex items-center justify-between border-b border-yellow-500/20 pb-2.5">
+              <div className="flex items-center gap-2">
+                <span className="w-3 h-3 rounded-full bg-yellow-400" />
+                <h2 className="text-sm sm:text-base font-extrabold text-yellow-400">
+                  GOLD XAU SIGNALS
+                </h2>
+              </div>
+              <span className="text-[11px] text-slate-400 font-mono-num">
+                M5 5 • M15 8 • H1 15
+              </span>
+            </div>
+            <div className="flex flex-col gap-3">
+              {TIMEFRAMES.map((tf) => renderSignalCard('GOLD', tf))}
+            </div>
+          </div>
+        </section>
+
+        {/* ================================================================ */}
+        {/* BOTTOM: PRESTASI AI & JURNAL LENGKAP                             */}
+        {/* ================================================================ */}
+        <section className="rounded-2xl bg-[#0e1526] border border-slate-800 p-4 flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-extrabold text-white flex items-center gap-2">
+              <BarChart3 className="w-5 h-5 text-sky-400" />
+              PRESTASI AI
+            </h2>
+            <div className="flex flex-wrap gap-1.5">
+              {perfTabs.map((tab) => (
+                <button
+                  key={tab}
+                  onClick={() => setPerfFilter(tab)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                    perfFilter === tab
+                      ? 'bg-sky-500 text-slate-950'
+                      : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Stats Row */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <div className="rounded-xl bg-[#090f1d] border border-slate-800 p-3">
+              <div className="text-[10px] text-slate-400 uppercase font-semibold">Jumlah Trade</div>
+              <div className="text-xl font-black font-mono-num text-white mt-0.5">{perfStats.total}</div>
+            </div>
+            <div className="rounded-xl bg-[#090f1d] border border-slate-800 p-3">
+              <div className="text-[10px] text-slate-400 uppercase font-semibold">Win Rate</div>
+              <div className="text-xl font-black font-mono-num text-sky-400 mt-0.5">
+                {perfStats.winRate}%
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#090f1d] border border-slate-800 p-3">
+              <div className="text-[10px] text-slate-400 uppercase font-semibold">TP / SL</div>
+              <div className="text-xl font-black font-mono-num mt-0.5">
+                <span className="text-emerald-400">{perfStats.tpHits}</span>
+                <span className="text-slate-600 mx-1">/</span>
+                <span className="text-rose-400">{perfStats.slHits}</span>
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#090f1d] border border-slate-800 p-3">
+              <div className="text-[10px] text-slate-400 uppercase font-semibold">Manual Cut</div>
+              <div className="text-xl font-black font-mono-num text-amber-300 mt-0.5">
+                {perfStats.cuts}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#090f1d] border border-slate-800 p-3">
+              <div className="text-[10px] text-slate-400 uppercase font-semibold">Menang / Kalah</div>
+              <div className="text-xl font-black font-mono-num mt-0.5">
+                <span className="text-emerald-400">{perfStats.wins}</span>
+                <span className="text-slate-600 mx-1">/</span>
+                <span className="text-rose-400">{perfStats.losses}</span>
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#090f1d] border border-slate-800 p-3">
+              <div className="text-[10px] text-slate-400 uppercase font-semibold">Jumlah PnL (pts)</div>
+              <div
+                className={`text-xl font-black font-mono-num mt-0.5 ${
+                  perfStats.totalPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {perfStats.totalPnl > 0 ? '+' : ''}
+                {perfStats.totalPnl.toFixed(2)}
+              </div>
+            </div>
+          </div>
+
+          {/* Complete Journal Table */}
+          <div className="mt-2">
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="text-sm font-bold text-slate-200">
+                Jurnal Lengkap ({filteredJournal.length})
+              </h3>
+              {journal.length > 0 && (
+                <button
+                  onClick={() => setJournal([])}
+                  className="text-[11px] text-slate-400 hover:text-rose-400 transition cursor-pointer"
+                >
+                  Kosongkan Jurnal
+                </button>
+              )}
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#090f1d]">
+              <table className="w-full text-left border-collapse text-xs min-w-[740px]">
+                <thead className="bg-slate-900/90 text-slate-400 text-[11px] uppercase">
+                  <tr>
+                    <th className="py-2.5 px-3">Asset</th>
+                    <th className="py-2.5 px-3">TF</th>
+                    <th className="py-2.5 px-3">Arah</th>
+                    <th className="py-2.5 px-3">Jenis</th>
+                    <th className="py-2.5 px-3">Entry → Close</th>
+                    <th className="py-2.5 px-3">PnL</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-3">SL Mode / OB</th>
+                    <th className="py-2.5 px-3">Masa</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {filteredJournal.length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="py-8 text-center text-slate-500">
+                        Tiada rekod jurnal lagi. Signal yang kena TP, SL, Expired atau Cut Manual akan masuk ke sini secara automatik.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredJournal.map((j) => (
+                      <tr key={j.id} className="hover:bg-slate-800/35 transition">
+                        <td
+                          className={`py-2.5 px-3 font-extrabold ${
+                            j.asset === 'BTC' ? 'text-orange-400' : 'text-yellow-400'
+                          }`}
+                        >
+                          {j.asset}
+                        </td>
+                        <td className="py-2.5 px-3 font-bold text-slate-200">{j.tf}</td>
+                        <td
+                          className={`py-2.5 px-3 font-bold ${
+                            j.direction === 'BUY' ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {j.direction}
+                        </td>
+                        <td className="py-2.5 px-3 text-sky-300 font-semibold">{j.signalType}</td>
+                        <td className="py-2.5 px-3 font-mono-num text-slate-200">
+                          {fmtPrice(j.asset, j.entry)} → {fmtPrice(j.asset, j.close)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-3 font-mono-num font-bold ${
+                            j.pnlPts >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {fmtPts(j.asset, j.pnlPts)}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              j.status === 'TP HIT'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : j.status === 'SL HIT'
+                                  ? 'bg-rose-500/20 text-rose-300'
+                                  : j.status === 'CUT MANUAL'
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : 'bg-slate-700 text-slate-300'
+                            }`}
+                          >
+                            {j.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-[11px] text-slate-400">
+                          {j.slMode === 'OB_NIPIS' ? 'SL Nipis OB' : 'SL Std'} • {j.obContext}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono-num text-slate-400 text-[11px]">
+                          {fmtTime(j.closedAt)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* ================================================================== */}
+      {/* BANK OB BY ARIFFIN SETTINGS MODAL (MATCHING ATTACHED SCREENSHOTS)  */}
+      {/* ================================================================== */}
+      {showOBModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3"
+          onClick={() => setShowOBModal(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-[#141416] border border-slate-700/90 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Header */}
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+              <div>
+                <h2 className="text-base font-bold text-white">Bank OB by Ariffin</h2>
+                <p className="text-[11px] text-slate-400">Inputs • Konfigurasi Setup Tajam &amp; SL Nipis</p>
+              </div>
+              <button
+                onClick={() => setShowOBModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-5 overflow-y-auto flex flex-col gap-5 text-xs">
+              {/* Group 1: Horizontal Levels Configuration */}
+              <div className="flex flex-col gap-3">
+                <div className="text-[10px] font-bold tracking-wider uppercase text-slate-400">
+                  Horizontal Levels Configuration
+                </div>
+
+                <label className="flex items-center gap-2.5 cursor-pointer text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={obConfig.displayHorizontalLevels}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, displayHorizontalLevels: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-white rounded"
+                  />
+                  <span>Display Horizontal Levels</span>
+                </label>
+
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-300">Max Kept Levels</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={obConfig.maxKeptLevels}
+                    onChange={(e) =>
+                      setObConfig((c) => ({
+                        ...c,
+                        maxKeptLevels: Math.max(1, Math.min(50, Number(e.target.value) || 20)),
+                      }))
+                    }
+                    className="w-28 px-2.5 py-1.5 rounded-md bg-[#1f1f23] border border-slate-700 text-slate-100 font-mono-num"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">Bullish Level Accent</span>
+                  <input
+                    type="color"
+                    value={obConfig.bullishLevelAccent}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, bullishLevelAccent: e.target.value }))
+                    }
+                    className="w-9 h-7 rounded bg-transparent border border-slate-600 cursor-pointer"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">Bearish Level Accent</span>
+                  <input
+                    type="color"
+                    value={obConfig.bearishLevelAccent}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, bearishLevelAccent: e.target.value }))
+                    }
+                    className="w-9 h-7 rounded bg-transparent border border-slate-600 cursor-pointer"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">Tested Level Gray</span>
+                  <input
+                    type="color"
+                    value={obConfig.testedLevelGray}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, testedLevelGray: e.target.value }))
+                    }
+                    className="w-9 h-7 rounded bg-transparent border border-slate-600 cursor-pointer"
+                  />
+                </div>
+              </div>
+
+              <div className="border-t border-slate-800" />
+
+              {/* Group 2: Symmetric Zones Configuration */}
+              <div className="flex flex-col gap-3">
+                <div className="text-[10px] font-bold tracking-wider uppercase text-slate-400">
+                  Symmetric Zones Configuration
+                </div>
+
+                <label className="flex items-center gap-2.5 cursor-pointer text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={obConfig.displayStructuralZones}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, displayStructuralZones: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-white rounded"
+                  />
+                  <span>Display Structural Zones</span>
+                </label>
+
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-300">Zone Imbalance Source</span>
+                  <select
+                    value={obConfig.zoneImbalanceSource}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, zoneImbalanceSource: e.target.value as ZoneSource }))
+                    }
+                    className="w-28 px-2.5 py-1.5 rounded-md bg-[#1f1f23] border border-slate-700 text-slate-100"
+                  >
+                    <option value="Wick">Wick</option>
+                    <option value="Body">Body</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-300">Zone Projection Boundary</span>
+                  <select
+                    value={obConfig.zoneProjectionBoundary}
+                    onChange={(e) =>
+                      setObConfig((c) => ({
+                        ...c,
+                        zoneProjectionBoundary: e.target.value as ZoneSource,
+                      }))
+                    }
+                    className="w-28 px-2.5 py-1.5 rounded-md bg-[#1f1f23] border border-slate-700 text-slate-100"
+                  >
+                    <option value="Wick">Wick</option>
+                    <option value="Body">Body</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-300">Max Active Zones Per Trend</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={15}
+                    value={obConfig.maxActiveZonesPerTrend}
+                    onChange={(e) =>
+                      setObConfig((c) => ({
+                        ...c,
+                        maxActiveZonesPerTrend: Math.max(1, Math.min(15, Number(e.target.value) || 5)),
+                      }))
+                    }
+                    className="w-28 px-2.5 py-1.5 rounded-md bg-[#1f1f23] border border-slate-700 text-slate-100 font-mono-num"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">Demand Zone Fill</span>
+                  <input
+                    type="color"
+                    value={obConfig.demandZoneFill}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, demandZoneFill: e.target.value }))
+                    }
+                    className="w-9 h-7 rounded bg-transparent border border-slate-600 cursor-pointer"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">Supply Zone Fill</span>
+                  <input
+                    type="color"
+                    value={obConfig.supplyZoneFill}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, supplyZoneFill: e.target.value }))
+                    }
+                    className="w-9 h-7 rounded bg-transparent border border-slate-600 cursor-pointer"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">Tested Zone Fill</span>
+                  <input
+                    type="color"
+                    value={obConfig.testedZoneFill}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, testedZoneFill: e.target.value }))
+                    }
+                    className="w-9 h-7 rounded bg-transparent border border-slate-600 cursor-pointer"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2.5 cursor-pointer text-slate-200 pt-1">
+                  <input
+                    type="checkbox"
+                    checked={obConfig.showZoneMidpoint}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, showZoneMidpoint: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-white rounded"
+                  />
+                  <span>Show Zone Midpoint</span>
+                </label>
+
+                <label className="flex items-center gap-2.5 cursor-pointer text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={obConfig.eraseZoneOnMidpointViolation}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, eraseZoneOnMidpointViolation: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-white rounded"
+                  />
+                  <span>Erase Zone on Midpoint Violation</span>
+                </label>
+
+                <label className="flex items-center gap-2.5 cursor-pointer text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={obConfig.eraseZoneOnCloseViolation}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, eraseZoneOnCloseViolation: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-white rounded"
+                  />
+                  <span>Erase Zone on Close Violation</span>
+                </label>
+              </div>
+
+              <div className="border-t border-slate-800" />
+
+              {/* Group 3: Higher Resolution Timeframe */}
+              <div className="flex flex-col gap-3">
+                <div className="text-[10px] font-bold tracking-wider uppercase text-slate-400">
+                  Higher Resolution Timeframe
+                </div>
+
+                <label className="flex items-center gap-2.5 cursor-pointer text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={obConfig.enableMTFProjections}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, enableMTFProjections: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-white rounded"
+                  />
+                  <span>Enable MTF Projections</span>
+                </label>
+
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-300">HTF Resolution</span>
+                  <select
+                    value={obConfig.htfResolution}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, htfResolution: e.target.value as HTFResolution }))
+                    }
+                    className="w-28 px-2.5 py-1.5 rounded-md bg-[#1f1f23] border border-slate-700 text-slate-100"
+                  >
+                    <option value="1 hour">1 hour</option>
+                    <option value="4 hours">4 hours</option>
+                    <option value="1 day">1 day</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">HTF Demand Fill</span>
+                  <input
+                    type="color"
+                    value={obConfig.htfDemandFill}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, htfDemandFill: e.target.value }))
+                    }
+                    className="w-9 h-7 rounded bg-transparent border border-slate-600 cursor-pointer"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">HTF Supply Fill</span>
+                  <input
+                    type="color"
+                    value={obConfig.htfSupplyFill}
+                    onChange={(e) =>
+                      setObConfig((c) => ({ ...c, htfSupplyFill: e.target.value }))
+                    }
+                    className="w-9 h-7 rounded bg-transparent border border-slate-600 cursor-pointer"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div className="px-5 py-3.5 border-t border-slate-800 flex items-center justify-between gap-2 bg-[#111114]">
+              <button
+                onClick={() => setObConfig(DEFAULT_OB_CONFIG)}
+                className="px-3 py-1.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 text-xs font-semibold cursor-pointer"
+              >
+                Defaults
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setShowOBModal(false)}
+                  className="px-4 py-1.5 rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 text-xs font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={() => setShowOBModal(false)}
+                  className="px-5 py-1.5 rounded-lg bg-white text-slate-950 hover:bg-slate-200 text-xs font-bold cursor-pointer"
+                >
+                  Ok
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

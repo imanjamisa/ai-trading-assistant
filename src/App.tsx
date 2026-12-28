@@ -131,6 +131,8 @@ interface Signal {
   obZoneBottom: number | null;
   obInvalidated: boolean;
   obMidpointBreached: boolean;
+  obMidpointTicks: number;
+  obCloseTicks: number;
   htfAligned: boolean;
   createdAt: number;
   expiresAt: number;
@@ -160,12 +162,36 @@ interface PendingConfirm {
   direction: Direction;
   count: number;
   lastScanAt: number;
+  reason?: string;
 }
 
 const MAX_HISTORY_POINTS = 30;
 const MIN_HISTORY_FOR_SIGNAL = 8;
 const MAX_ACTIVE_SIGNALS = 6;
 const POLL_INTERVAL_MS = 3000;
+const AUTO_SCAN_INTERVAL_MS = 20000; // Imbas setiap 20s (elak signal bertukar setiap minit)
+const OB_BREACH_CONFIRM_TICKS = 3; // Perlu 3 tick berturut-turut sebelum dianggap pecah zon OB
+
+// Minimum momentum untuk tapis pasaran mendatar (chop)
+const MIN_MOMENTUM_BY_TF: Record<Timeframe, number> = {
+  M5: 0.22,
+  M15: 0.26,
+  H1: 0.3,
+};
+
+// Tempoh bertenang selepas entry supaya AI tidak terus suruh CUT pada noise awal
+const GRACE_PERIOD_MS: Record<Timeframe, number> = {
+  M5: 90 * 1000, // 1.5 minit
+  M15: 180 * 1000, // 3 minit
+  H1: 300 * 1000, // 5 minit
+};
+
+// Cooldown selepas signal ditutup supaya tidak terus keluar signal baru setiap minit
+const COOLDOWN_AFTER_CLOSE_MS: Record<Timeframe, number> = {
+  M5: 3 * 60 * 1000, // 3 minit
+  M15: 6 * 60 * 1000, // 6 minit
+  H1: 12 * 60 * 1000, // 12 minit
+};
 
 const SL_DISTANCES: Record<Asset, Record<Timeframe, number>> = {
   BTC: { M5: 350, M15: 560, H1: 1050 },
@@ -570,8 +596,8 @@ function computeTrendForTF(
 
   const prices = history.map((h) => h.price);
   const len = prices.length;
-  const shortWin = tf === 'M5' ? 3 : tf === 'M15' ? 5 : 7;
-  const longWin = Math.min(len, tf === 'M5' ? 8 : tf === 'M15' ? 12 : 18);
+  const shortWin = tf === 'M5' ? 4 : tf === 'M15' ? 6 : 8;
+  const longWin = Math.min(len, tf === 'M5' ? 10 : tf === 'M15' ? 14 : 20);
 
   const shortAvg = prices.slice(-shortWin).reduce((a, b) => a + b, 0) / shortWin;
   const longAvg = prices.slice(-longWin).reduce((a, b) => a + b, 0) / longWin;
@@ -580,14 +606,30 @@ function computeTrendForTF(
   const delta = latest - prev;
   const diff = shortAvg - longAvg;
 
-  // Determine direction purely from live momentum structure
-  const direction: Direction = diff > 0 ? 'BUY' : diff < 0 ? 'SELL' : delta >= 0 ? 'BUY' : 'SELL';
-
   const maxP = Math.max(...prices.slice(-longWin));
   const minP = Math.min(...prices.slice(-longWin));
   const range = Math.max(maxP - minP, latest * 0.0001);
   const momentum = Math.min(1, Math.abs(diff) / range);
   const volatility = range / latest;
+
+  // Tapis pasaran mendatar / flat (anti-chop): jangan keluarkan signal jika momentum lemah
+  if (momentum < MIN_MOMENTUM_BY_TF[tf] || Math.abs(diff) < latest * 0.00005) {
+    return null;
+  }
+
+  // Determine direction purely from live momentum structure
+  const direction: Direction = diff > 0 ? 'BUY' : 'SELL';
+
+  // Semak sokongan 3 tick terakhir supaya bukan satu spike rawak sahaja
+  const recentMoves = prices.slice(-4);
+  let agreedMoves = 0;
+  for (let i = 1; i < recentMoves.length; i++) {
+    if (direction === 'BUY' && recentMoves[i] >= recentMoves[i - 1]) agreedMoves++;
+    if (direction === 'SELL' && recentMoves[i] <= recentMoves[i - 1]) agreedMoves++;
+  }
+  if (agreedMoves < 2) {
+    return null;
+  }
 
   // Classify Pullback / DIRECT / RSS
   const posInRange = (latest - minP) / range;
@@ -629,25 +671,25 @@ function buildSignalCandidate(
   let obContext = 'Tiada OB Segar';
 
   if (matchedZone) {
-    const buffer = baseDist * 0.14;
+    const buffer = baseDist * 0.22; // Ruang bernafas supaya tidak mudah kena CUT oleh noise
     if (direction === 'BUY') {
       const candidateSL = matchedZone.bottom - buffer;
       const dist = entry - candidateSL;
-      // Only use SL Nipis when it sits tightly inside 25%-80% of base SL
-      if (dist > baseDist * 0.25 && dist < baseDist * 0.85) {
+      // Hanya guna SL Nipis jika jarak antara 55% - 85% SL asas (elak SL terlalu sempit)
+      if (dist >= baseDist * 0.55 && dist <= baseDist * 0.85) {
         slNipis = candidateSL;
       } else {
-        slNipis = entry - baseDist * 0.62;
+        slNipis = entry - baseDist * 0.72;
       }
       riskSavedPct = Math.round(((baseDist - (entry - slNipis)) / baseDist) * 100);
       obContext = matchedZone.tested ? 'Tested Buy Zone' : 'Fresh Buy Zone';
     } else {
       const candidateSL = matchedZone.top + buffer;
       const dist = candidateSL - entry;
-      if (dist > baseDist * 0.25 && dist < baseDist * 0.85) {
+      if (dist >= baseDist * 0.55 && dist <= baseDist * 0.85) {
         slNipis = candidateSL;
       } else {
-        slNipis = entry + baseDist * 0.62;
+        slNipis = entry + baseDist * 0.72;
       }
       riskSavedPct = Math.round(((baseDist - (slNipis - entry)) / baseDist) * 100);
       obContext = matchedZone.tested ? 'Tested Sell Zone' : 'Fresh Sell Zone';
@@ -689,6 +731,8 @@ function buildSignalCandidate(
     obZoneBottom: matchedZone ? matchedZone.bottom : null,
     obInvalidated: false,
     obMidpointBreached: false,
+    obMidpointTicks: 0,
+    obCloseTicks: 0,
     htfAligned,
     createdAt: nowTs,
     expiresAt: nowTs + EXPIRY_MINUTES[tf] * 60 * 1000,
@@ -1175,6 +1219,10 @@ export default function App() {
 
   // Pending 2x confirmation tracker per asset-TF
   const confirmRef = useRef<Record<string, PendingConfirm>>({});
+  // Cooldown tracker selepas signal ditutup (elak signal baru keluar setiap minit)
+  const cooldownRef = useRef<Record<string, number>>({});
+  // Mesej status setiap slot TF untuk ketelusan kenapa AI belum letak signal
+  const slotStatusRef = useRef<Record<string, string>>({});
   // Latest refs for polling interval without re-creating timers
   const btcFeedRef = useRef(btcFeed);
   const goldFeedRef = useRef(goldFeed);
@@ -1301,26 +1349,33 @@ export default function App() {
         const hitSL = sig.direction === 'BUY' ? currentPrice <= sig.slActive : currentPrice >= sig.slActive;
         const expired = now >= sig.expiresAt;
 
-        // Bank OB midpoint / close violation check for sharper minimal loss warnings
-        let midpointBreached = sig.obMidpointBreached;
-        let invalidated = sig.obInvalidated;
+        // Bank OB midpoint / close violation check: perlukan 3 tick berturut-turut (elak CUT palsu!)
+        let midpointTicks = sig.obMidpointTicks ?? 0;
+        let closeTicks = sig.obCloseTicks ?? 0;
         if (sig.obZoneMidpoint !== null) {
-          midpointBreached =
+          const isMidBreach =
             sig.direction === 'BUY'
               ? currentPrice < sig.obZoneMidpoint
               : currentPrice > sig.obZoneMidpoint;
+          midpointTicks = isMidBreach ? Math.min(OB_BREACH_CONFIRM_TICKS, midpointTicks + 1) : 0;
         }
         if (sig.obZoneBottom !== null && sig.obZoneTop !== null) {
-          invalidated =
+          const isCloseBreach =
             sig.direction === 'BUY'
               ? currentPrice < sig.obZoneBottom
               : currentPrice > sig.obZoneTop;
+          closeTicks = isCloseBreach ? Math.min(OB_BREACH_CONFIRM_TICKS, closeTicks + 1) : 0;
         }
+        const midpointBreached = midpointTicks >= OB_BREACH_CONFIRM_TICKS;
+        const invalidated = closeTicks >= OB_BREACH_CONFIRM_TICKS;
 
         if (hitTP || hitSL || expired) {
           const status: TradeStatus = hitTP ? 'TP HIT' : hitSL ? 'SL HIT' : 'EXPIRED';
           const closePrice = hitTP ? sig.tpActive : hitSL ? sig.slActive : currentPrice;
           const pnlPts = sig.direction === 'BUY' ? closePrice - sig.entry : sig.entry - closePrice;
+          const key = `${sig.asset}-${sig.tf}`;
+          cooldownRef.current[key] = now + COOLDOWN_AFTER_CLOSE_MS[sig.tf];
+          delete confirmRef.current[key];
           closedEntries.push({
             id: `jrn-${sig.id}`,
             asset: sig.asset,
@@ -1344,6 +1399,8 @@ export default function App() {
             ...sig,
             obMidpointBreached: midpointBreached,
             obInvalidated: invalidated,
+            obMidpointTicks: midpointTicks,
+            obCloseTicks: closeTicks,
           });
         }
       }
@@ -1354,7 +1411,7 @@ export default function App() {
 
       return remaining;
     });
-  }, [btcFeed.price, btcFeed.status, goldFeed.price, goldFeed.status, nowTick]);
+  }, [btcFeed.lastUpdated, btcFeed.price, btcFeed.status, goldFeed.lastUpdated, goldFeed.price, goldFeed.status]);
 
   // Manual CUT action
   const handleManualCut = useCallback((sigId: string) => {
@@ -1365,6 +1422,9 @@ export default function App() {
       const feed = target.asset === 'BTC' ? btcFeedRef.current : goldFeedRef.current;
       const closePrice = feed.price ?? target.entry;
       const pnlPts = target.direction === 'BUY' ? closePrice - target.entry : target.entry - closePrice;
+      const key = `${target.asset}-${target.tf}`;
+      cooldownRef.current[key] = now + COOLDOWN_AFTER_CLOSE_MS[target.tf];
+      delete confirmRef.current[key];
 
       setJournal((jPrev) => [
         {
@@ -1399,7 +1459,7 @@ export default function App() {
     );
   }, []);
 
-  // SCAN SEMUA TF (BTC + GOLD x M5, M15, H1)
+  // SCAN SEMUA TF (BTC + GOLD x M5, M15, H1) — tapis ketat sebelum keluar signal
   const runScanAllTF = useCallback(() => {
     const now = Date.now();
     setLastScanTime(now);
@@ -1422,6 +1482,9 @@ export default function App() {
 
     let waitingHistory = 0;
     let confirming = 0;
+    let filteredChop = 0;
+    let filteredHTF = 0;
+    let coolingDown = 0;
 
     for (const { asset, feed } of assets) {
       // Never emit signals if asset feed is offline
@@ -1436,9 +1499,53 @@ export default function App() {
 
       for (const tf of TIMEFRAMES) {
         const key = `${asset}-${tf}`;
-        const trend = computeTrendForTF(feed.history, tf);
-        if (!trend) continue;
 
+        // 1) Cooldown selepas tutup trade (elak signal baru keluar setiap minit)
+        const cdUntil = cooldownRef.current[key] ?? 0;
+        if (now < cdUntil) {
+          coolingDown += 1;
+          slotStatusRef.current[key] = `Cooldown ${fmtCountdown(cdUntil, now)} selepas trade terakhir`;
+          continue;
+        }
+
+        // 2) Tapis pasaran mendatar / chop
+        const trend = computeTrendForTF(feed.history, tf);
+        if (!trend) {
+          filteredChop += 1;
+          // Reset pengesahan jika momentum hilang supaya hanya trend kukuh dikira 2X
+          delete confirmRef.current[key];
+          slotStatusRef.current[key] = 'Pasaran mendatar / chop — AI tunggu trend jelas';
+          continue;
+        }
+
+        // 3) Jangan lawan arah HTF (Bank OB MTF Bias)
+        const againstHTF =
+          (trend.direction === 'BUY' && ob.htfBias === 'BEARISH') ||
+          (trend.direction === 'SELL' && ob.htfBias === 'BULLISH');
+        if (againstHTF) {
+          filteredHTF += 1;
+          delete confirmRef.current[key];
+          slotStatusRef.current[key] = `Ditapis: ${trend.direction} lawan arah HTF (${ob.htfBias})`;
+          continue;
+        }
+
+        // 4) Elak entry betul-betul berhampiran zon OB lawan yang masih segar
+        const nearOpposingFreshOB =
+          trend.direction === 'BUY'
+            ? ob.nearestSellZone &&
+              !ob.nearestSellZone.tested &&
+              Math.abs(ob.nearestSellZone.bottom - feed.price) < SL_DISTANCES[asset][tf] * 0.35
+            : ob.nearestBuyZone &&
+              !ob.nearestBuyZone.tested &&
+              Math.abs(feed.price - ob.nearestBuyZone.top) < SL_DISTANCES[asset][tf] * 0.35;
+        if (nearOpposingFreshOB) {
+          filteredHTF += 1;
+          delete confirmRef.current[key];
+          slotStatusRef.current[key] = `Ditapis: terlalu dekat zon ${trend.direction === 'BUY' ? 'Sell' : 'Buy'} OB segar`;
+          continue;
+        }
+
+        // 5) Pengesahan 2X berturut-turut
         const prevConf = confirmRef.current[key];
         let newCount = 1;
         if (prevConf && prevConf.direction === trend.direction) {
@@ -1451,6 +1558,7 @@ export default function App() {
         };
 
         if (newCount >= 2) {
+          slotStatusRef.current[key] = 'CONFIRMED 2X • Setup kukuh disahkan';
           candidates.push(
             buildSignalCandidate(
               asset,
@@ -1466,6 +1574,7 @@ export default function App() {
           );
         } else {
           confirming += 1;
+          slotStatusRef.current[key] = `Confirm 1/2 (${trend.direction}) — menunggu pengesahan ke-2`;
         }
       }
     }
@@ -1489,88 +1598,109 @@ export default function App() {
     });
 
     if (addedCount > 0) {
-      setScanNote(`Berjaya! ${addedCount} signal baru CONFIRMED 2X ditambah.`);
-    } else if (waitingHistory > 0 && confirming === 0) {
+      setScanNote(`Sah! ${addedCount} signal berkualiti CONFIRMED 2X ditambah (tapis anti-chop + HTF).`);
+    } else if (waitingHistory > 0 && confirming === 0 && filteredChop === 0) {
       setScanNote(
         `Mengumpul sejarah live (${Math.min(bFeed.history.length, gFeed.history.length)}/${MIN_HISTORY_FOR_SIGNAL} titik minimum)...`
       );
     } else if (confirming > 0) {
-      setScanNote(`Trend 1/2 dikesan pada ${confirming} TF — tekan SCAN sekali lagi atau tunggu Auto Scan.`);
+      setScanNote(`Sedang mengesahkan ${confirming} TF (1/2) — AI tunggu Confirm 2X sebelum papar.`);
+    } else if (coolingDown > 0 || filteredChop > 0 || filteredHTF > 0) {
+      setScanNote(
+        `Tapisan aktif: ${filteredChop} mendatar/chop, ${filteredHTF} lawan HTF/OB, ${coolingDown} cooldown. Tiada signal dipaksa.`
+      );
     } else {
-      setScanNote('Semua slot aktif telah dipenuhi atau tiada setup duplicate dibenarkan.');
+      setScanNote('Semua slot aktif telah dipenuhi atau tiada setup baharu yang betul-betul confirm.');
     }
   }, []);
 
-  // Auto-scan loop every 6 seconds when enabled
+  // Auto-scan setiap 20 saat (lebih stabil — elak signal bertukar setiap minit)
   useEffect(() => {
     if (!autoScan) return;
     const id = setInterval(() => {
       runScanAllTF();
-    }, 6000);
+    }, AUTO_SCAN_INTERVAL_MS);
     return () => clearInterval(id);
   }, [autoScan, runScanAllTF]);
 
-  // Compute CADANGAN AI for any active signal
+  // Compute CADANGAN AI — tenang & tidak terus suruh CUT selepas entry
   const getAIAdvice = (sig: Signal, currentPrice: number | null): {
     label: AIAdvice;
     lossPct: number;
     pnlPts: number;
     reason: string;
+    inGrace: boolean;
   } => {
     if (currentPrice === null) {
-      return { label: 'BIAR DULU', lossPct: 0, pnlPts: 0, reason: 'Harga beku' };
+      return { label: 'BIAR DULU', lossPct: 0, pnlPts: 0, reason: 'Harga beku', inGrace: false };
     }
     const pnlPts = sig.direction === 'BUY' ? currentPrice - sig.entry : sig.entry - currentPrice;
     const slDistance = Math.max(Math.abs(sig.entry - sig.slActive), 0.0001);
     const lossPct = pnlPts < 0 ? Math.min(100, (Math.abs(pnlPts) / slDistance) * 100) : 0;
 
-    // Bank OB Violation sharply accelerates cut advice for minimal loss!
-    if (sig.obInvalidated && obConfig.eraseZoneOnCloseViolation) {
+    const elapsedMs = Date.now() - sig.createdAt;
+    const graceMs = GRACE_PERIOD_MS[sig.tf];
+    const inGrace = elapsedMs < graceMs;
+
+    // Tempoh bertenang selepas entry: elak panik CUT pada noise awal (kecuali hampir kena SL >= 85%)
+    if (inGrace && lossPct < 85) {
+      const remainSec = Math.max(0, Math.ceil((graceMs - elapsedMs) / 1000));
+      return {
+        label: 'BIAR DULU',
+        lossPct,
+        pnlPts,
+        reason:
+          pnlPts >= 0
+            ? 'Entry baru & dalam untung — biar setup jalan'
+            : `Tempoh bertenang (${remainSec}s) — rugi terkawal ${lossPct.toFixed(0)}%`,
+        inGrace: true,
+      };
+    }
+
+    // Bank OB Violation hanya diambil kira selepas 3 tick berturut-turut + rugi signifikan
+    if (sig.obInvalidated && obConfig.eraseZoneOnCloseViolation && lossPct >= 60) {
       return {
         label: 'CUT SEKARANG',
         lossPct,
         pnlPts,
-        reason: 'OB Close Violation — zon terbatal!',
+        reason: `OB Close Violation (${OB_BREACH_CONFIRM_TICKS} tick) + rugi ${lossPct.toFixed(0)}%`,
+        inGrace: false,
       };
     }
-    if (sig.obMidpointBreached && obConfig.eraseZoneOnMidpointViolation) {
-      if (lossPct >= 45) {
-        return {
-          label: 'CUT SEKARANG',
-          lossPct,
-          pnlPts,
-          reason: 'Midpoint OB pecah + rugi melebihi 45%',
-        };
-      }
+    if (sig.obMidpointBreached && obConfig.eraseZoneOnMidpointViolation && lossPct >= 45) {
       return {
         label: 'BERSEDIA CUT',
         lossPct,
         pnlPts,
-        reason: 'Midpoint OB ditembusi — pantau rapat',
+        reason: `Midpoint OB pecah (${OB_BREACH_CONFIRM_TICKS} tick) — pantau rapat`,
+        inGrace: false,
       };
     }
 
-    if (lossPct >= 70) {
+    if (lossPct >= 82) {
       return {
         label: 'CUT SEKARANG',
         lossPct,
         pnlPts,
-        reason: `Rugi ${lossPct.toFixed(0)}% ke SL`,
+        reason: `Rugi ${lossPct.toFixed(0)}% hampir sentuh SL`,
+        inGrace: false,
       };
     }
-    if (lossPct >= 40) {
+    if (lossPct >= 55) {
       return {
         label: 'BERSEDIA CUT',
         lossPct,
         pnlPts,
         reason: `Rugi ${lossPct.toFixed(0)}% menghampiri SL`,
+        inGrace: false,
       };
     }
     return {
       label: 'BIAR DULU',
       lossPct,
       pnlPts,
-      reason: pnlPts >= 0 ? 'Dalam zon untung' : `Rugi terkawal (${lossPct.toFixed(0)}%)`,
+      reason: pnlPts >= 0 ? 'Dalam zon untung — hold ikut TP' : `Rugi terkawal (${lossPct.toFixed(0)}%) — beri ruang bernafas`,
+      inGrace: false,
     };
   };
 
@@ -1637,11 +1767,13 @@ export default function App() {
                 ? 'OFFLINE - HARGA BEKU'
                 : feed.history.length < MIN_HISTORY_FOR_SIGNAL
                   ? `Kumpul sejarah live (${feed.history.length}/${MIN_HISTORY_FOR_SIGNAL})`
-                  : confirmState
-                    ? `Menunggu Confirm 2X (${confirmState.count}/2 • ${confirmState.direction})`
-                    : 'Sedia untuk scan trend...'}
+                  : slotStatusRef.current[`${asset}-${tf}`]
+                    ? slotStatusRef.current[`${asset}-${tf}`]
+                    : confirmState
+                      ? `Menunggu Confirm 2X (${confirmState.count}/2 • ${confirmState.direction})`
+                      : 'AI tunggu setup betul-betul confirm...'}
             </span>
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 shrink-0">
               {ob.zones.filter((z) => !z.tested).length} Fresh OB
             </span>
           </div>

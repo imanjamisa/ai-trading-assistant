@@ -187,6 +187,7 @@ const LS_KEYS = {
   circuit: 'ai_trading_circuit_v2',
   rr: 'ai_trading_rr_v2',
   h1Gate: 'ai_trading_h1gate_v2',
+  macro: 'ai_trading_macro_v1',
 };
 
 // Minimum momentum untuk tapis pasaran mendatar (chop)
@@ -664,10 +665,54 @@ function analyzeBankOB(history: PricePoint[], config: BankOBConfig): OBAnalysis 
 // TREND & SIGNAL SCORING
 // =============================================================================
 
+function calcEMA(values: number[], period: number): number {
+  if (values.length === 0) return 0;
+  const k = 2 / (Math.max(2, period) + 1);
+  let ema = values[0];
+  for (let i = 1; i < values.length; i++) {
+    ema = values[i] * k + ema * (1 - k);
+  }
+  return ema;
+}
+
+function computeMacroTrend(
+  macroPrices: number[],
+  fallbackHistory: PricePoint[],
+  asset: Asset
+): { bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL'; emaFast: number; emaSlow: number; strength: number } {
+  const src = macroPrices.length >= 12 ? macroPrices : fallbackHistory.map((h) => h.price);
+  if (src.length < 8) {
+    return { bias: 'NEUTRAL', emaFast: 0, emaSlow: 0, strength: 0 };
+  }
+  const latest = src[src.length - 1];
+  const fastPeriod = Math.min(12, Math.max(4, Math.floor(src.length * 0.3)));
+  const slowPeriod = Math.min(26, Math.max(8, Math.floor(src.length * 0.7)));
+  const emaFast = calcEMA(src, fastPeriod);
+  const emaSlow = calcEMA(src, slowPeriod);
+  const slopeStart = src[Math.max(0, src.length - slowPeriod)];
+  const slopeDiff = latest - slopeStart;
+
+  const minDiff = asset === 'GOLD' ? 0.5 : latest * 0.00018;
+  const hi = Math.max(...src);
+  const lo = Math.min(...src);
+  const range = Math.max(hi - lo, minDiff * 2);
+  const strength = Math.min(1, Math.abs(emaFast - emaSlow) / range);
+
+  // Kunci arah makro hanya bila EMA12, EMA26, harga semasa & slope SEMUA searah
+  if (emaFast < emaSlow - minDiff * 0.2 && latest < emaSlow && slopeDiff < -minDiff) {
+    return { bias: 'BEARISH', emaFast, emaSlow, strength };
+  }
+  if (emaFast > emaSlow + minDiff * 0.2 && latest > emaSlow && slopeDiff > minDiff) {
+    return { bias: 'BULLISH', emaFast, emaSlow, strength };
+  }
+  return { bias: 'NEUTRAL', emaFast, emaSlow, strength };
+}
+
 function computeTrendForTF(
   history: PricePoint[],
   tf: Timeframe,
-  prevDirection?: Direction
+  prevDirection?: Direction,
+  asset?: Asset
 ): { direction: Direction; signalType: SignalType; momentum: number; volatility: number; isSpike: boolean } | null {
   if (history.length < MIN_HISTORY_FOR_SIGNAL) return null;
 
@@ -699,17 +744,31 @@ function computeTrendForTF(
   const baseMinMom = MIN_MOMENTUM_BY_TF[tf];
   const requiredMom = prevDirection && prevDirection !== direction ? baseMinMom * 1.25 : baseMinMom;
 
+  // Minimum pergerakan bersih supaya GOLD tak trigger pada noise $0.10-$0.30
+  const minNoiseDiff = asset === 'GOLD' ? 0.35 : latest * 0.00005;
+
   // Tapis pasaran mendatar / flat (anti-chop)
-  if (momentum < requiredMom || Math.abs(diff) < latest * 0.00005) {
+  if (momentum < requiredMom || Math.abs(diff) < minNoiseDiff) {
     return null;
   }
 
-  // Semak sokongan 3 tick terakhir supaya bukan satu spike rawak sahaja
-  const recentMoves = prices.slice(-4);
+  // Buang tick harga yang berulang sama (flat ticks — kerap berlaku pada Gold-API)
+  const uniqueRecent: number[] = [];
+  for (let i = Math.max(0, len - 10); i < len; i++) {
+    if (uniqueRecent.length === 0 || uniqueRecent[uniqueRecent.length - 1] !== prices[i]) {
+      uniqueRecent.push(prices[i]);
+    }
+  }
+  if (uniqueRecent.length < 3) {
+    return null;
+  }
+
+  // Wajib pergerakan SEBENAR (> / <), bukan mendatar (>= / <=)
+  const recentMoves = uniqueRecent.slice(-4);
   let agreedMoves = 0;
   for (let i = 1; i < recentMoves.length; i++) {
-    if (direction === 'BUY' && recentMoves[i] >= recentMoves[i - 1]) agreedMoves++;
-    if (direction === 'SELL' && recentMoves[i] <= recentMoves[i - 1]) agreedMoves++;
+    if (direction === 'BUY' && recentMoves[i] > recentMoves[i - 1]) agreedMoves++;
+    if (direction === 'SELL' && recentMoves[i] < recentMoves[i - 1]) agreedMoves++;
   }
   if (agreedMoves < 2) {
     return null;
@@ -1294,6 +1353,10 @@ export default function App() {
   const lastBiasRef = useRef<Record<string, Direction>>({});
   // Cooldown tracker selepas signal ditutup (persist ke localStorage)
   const cooldownRef = useRef<Record<string, number>>(loadLS<Record<string, number>>(LS_KEYS.cooldowns, {}));
+  // Sejarah makro (hingga 180 perubahan harga unik setiap aset) untuk kekal ingat arah besar GOLD/BTC
+  const macroHistoryRef = useRef<Record<Asset, number[]>>(
+    loadLS<Record<Asset, number[]>>(LS_KEYS.macro, { BTC: [], GOLD: [] })
+  );
   // Mesej status setiap slot TF untuk ketelusan kenapa AI belum letak signal
   const slotStatusRef = useRef<Record<string, string>>({});
   // Latest refs for polling/timer without re-creating intervals
@@ -1387,6 +1450,17 @@ export default function App() {
       return [...prev.history, point].slice(-MAX_HISTORY_POINTS);
     };
 
+    const recordMacroPrice = (asset: Asset, price: number) => {
+      const arr = macroHistoryRef.current[asset];
+      const last = arr[arr.length - 1];
+      const minStep = asset === 'GOLD' ? 0.25 : price * 0.00005;
+      if (last === undefined || Math.abs(price - last) >= minStep) {
+        const next = [...arr, price].slice(-180);
+        macroHistoryRef.current[asset] = next;
+        saveLS(LS_KEYS.macro, macroHistoryRef.current);
+      }
+    };
+
     const pollOnce = async () => {
       const now = Date.now();
 
@@ -1394,6 +1468,7 @@ export default function App() {
       try {
         const res = await fetchLiveBTC();
         if (!mounted) return;
+        recordMacroPrice('BTC', res.price);
         setBtcFeed((prev) => ({
           price: res.price,
           prevPrice: prev.price,
@@ -1416,6 +1491,7 @@ export default function App() {
       try {
         const res = await fetchLiveGOLD();
         if (!mounted) return;
+        recordMacroPrice('GOLD', res.price);
         setGoldFeed((prev) => ({
           price: res.price,
           prevPrice: prev.price,
@@ -1719,8 +1795,10 @@ export default function App() {
       }
 
       const ob = analyzeBankOB(feed.history, cfg);
+      // Macro EMA Gate (menggunakan sejarah panjang unik dalam localStorage supaya GOLD tak lawan trend besar!)
+      const macro = computeMacroTrend(macroHistoryRef.current[asset], feed.history, asset);
       // H1 MTF Gate: kira arah H1 terlebih dahulu sebagai penapis utama M5/M15
-      const h1Trend = computeTrendForTF(feed.history, 'H1', lastBiasRef.current[`${asset}-H1`]);
+      const h1Trend = computeTrendForTF(feed.history, 'H1', lastBiasRef.current[`${asset}-H1`], asset);
 
       for (const tf of TIMEFRAMES) {
         const key = `${asset}-${tf}`;
@@ -1733,8 +1811,8 @@ export default function App() {
           continue;
         }
 
-        // 2) Tapis pasaran mendatar / chop + hysteresis buffer
-        const trend = computeTrendForTF(feed.history, tf, lastBiasRef.current[key]);
+        // 2) Tapis pasaran mendatar / chop + hysteresis buffer + buang flat ticks
+        const trend = computeTrendForTF(feed.history, tf, lastBiasRef.current[key], asset);
         if (!trend) {
           filteredChop += 1;
           delete confirmRef.current[key];
@@ -1747,6 +1825,17 @@ export default function App() {
           filteredChop += 1;
           delete confirmRef.current[key];
           slotStatusRef.current[key] = 'Lonjakan spike dikesan — tunggu retest/pullback stabil';
+          continue;
+        }
+
+        // 2c) Macro EMA Trend Gate: halang BUY bila SELL masih kuat (dan sebaliknya)
+        const againstMacro =
+          (trend.direction === 'BUY' && macro.bias === 'BEARISH') ||
+          (trend.direction === 'SELL' && macro.bias === 'BULLISH');
+        if (againstMacro) {
+          filteredHTF += 1;
+          delete confirmRef.current[key];
+          slotStatusRef.current[key] = `Ditapis Macro EMA: ${trend.direction} disekat sebab ${macro.bias === 'BEARISH' ? 'SELL' : 'BUY'} masih kuat`;
           continue;
         }
 

@@ -121,6 +121,8 @@ interface Signal {
   tpBase: number;
   slActive: number;
   tpActive: number;
+  rrRatio: number;
+  breakEvenActive: boolean;
   obContext: string;
   obZoneMidpoint: number | null;
   obZoneTop: number | null;
@@ -160,12 +162,32 @@ interface PendingConfirm {
   reason?: string;
 }
 
+interface CircuitState {
+  consecutiveSL: Record<Asset, number>;
+  lockedUntil: Record<Asset, number>;
+}
+
 const MAX_HISTORY_POINTS = 30;
 const MIN_HISTORY_FOR_SIGNAL = 8;
 const MAX_ACTIVE_SIGNALS = 6;
 const POLL_INTERVAL_MS = 3000;
 const AUTO_SCAN_INTERVAL_MS = 20000; // Imbas setiap 20s (elak signal bertukar setiap minit)
 const OB_BREACH_CONFIRM_TICKS = 3; // Perlu 3 tick berturut-turut sebelum dianggap pecah zon OB
+const CIRCUIT_BREAKER_SL_LIMIT = 3; // 3 SL berturut-turut → kunci auto-scan aset 30 minit
+const CIRCUIT_BREAKER_LOCK_MS = 30 * 60 * 1000;
+const BREAK_EVEN_TRIGGER_RATIO = 0.5; // +50% ke TP → alih SL ke Entry (Risiko 0)
+const AI_LEARN_MIN_TRADES = 4; // Minimum trade sebelum AI mula belajar/tapis kombinasi
+const AI_LEARN_BLOCK_WINRATE = 45; // Sekat kombinasi jika win rate < 45%
+
+// LocalStorage keys (data kekal walaupun refresh / tutup tab phone)
+const LS_KEYS = {
+  journal: 'ai_trading_journal_v2',
+  signals: 'ai_trading_signals_v2',
+  cooldowns: 'ai_trading_cooldowns_v2',
+  circuit: 'ai_trading_circuit_v2',
+  rr: 'ai_trading_rr_v2',
+  h1Gate: 'ai_trading_h1gate_v2',
+};
 
 // Minimum momentum untuk tapis pasaran mendatar (chop)
 const MIN_MOMENTUM_BY_TF: Record<Timeframe, number> = {
@@ -200,6 +222,65 @@ const EXPIRY_MINUTES: Record<Timeframe, number> = {
 };
 
 const TIMEFRAMES: Timeframe[] = ['M5', 'M15', 'H1'];
+
+const RR_OPTIONS: number[] = [1, 1.5, 2];
+
+function loadLS<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveLS(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // abaikan jika storage penuh
+  }
+}
+
+function getTradingSession(ts: number): { label: string; quality: 'TINGGI' | 'SEDERHANA' | 'RENDAH' } {
+  // Waktu Malaysia (UTC+8)
+  const mytHour = (new Date(ts).getUTCHours() + 8) % 24;
+  if (mytHour >= 20 || mytHour < 1) return { label: 'London / NY Overlap', quality: 'TINGGI' };
+  if (mytHour >= 15 && mytHour < 20) return { label: 'Sesi London', quality: 'TINGGI' };
+  if (mytHour >= 1 && mytHour < 5) return { label: 'Lewat NY', quality: 'SEDERHANA' };
+  if (mytHour >= 5 && mytHour < 8) return { label: 'Rollover / Spread Lebar', quality: 'RENDAH' };
+  return { label: 'Sesi Asia', quality: 'SEDERHANA' };
+}
+
+function exportJournalCSV(entries: JournalEntry[]): void {
+  const header = ['ID', 'Asset', 'TF', 'Direction', 'SignalType', 'Score', 'Entry', 'Close', 'SL', 'TP', 'PnL', 'Status', 'OBContext', 'OpenedAt', 'ClosedAt'];
+  const rows = entries.map((e) => [
+    e.id,
+    e.asset,
+    e.tf,
+    e.direction,
+    e.signalType,
+    `${e.score}%`,
+    e.entry.toFixed(2),
+    e.close.toFixed(2),
+    e.sl.toFixed(2),
+    e.tp.toFixed(2),
+    e.pnlPts.toFixed(2),
+    e.status,
+    `"${(e.obContext || '').replace(/"/g, '""')}"`,
+    new Date(e.openedAt).toISOString(),
+    new Date(e.closedAt).toISOString(),
+  ]);
+  const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `jurnal-ai-trading-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 const DEFAULT_OB_CONFIG: BankOBConfig = {
   displayHorizontalLevels: true,
@@ -585,8 +666,9 @@ function analyzeBankOB(history: PricePoint[], config: BankOBConfig): OBAnalysis 
 
 function computeTrendForTF(
   history: PricePoint[],
-  tf: Timeframe
-): { direction: Direction; signalType: SignalType; momentum: number; volatility: number } | null {
+  tf: Timeframe,
+  prevDirection?: Direction
+): { direction: Direction; signalType: SignalType; momentum: number; volatility: number; isSpike: boolean } | null {
   if (history.length < MIN_HISTORY_FOR_SIGNAL) return null;
 
   const prices = history.map((h) => h.price);
@@ -607,13 +689,20 @@ function computeTrendForTF(
   const momentum = Math.min(1, Math.abs(diff) / range);
   const volatility = range / latest;
 
-  // Tapis pasaran mendatar / flat (anti-chop): jangan keluarkan signal jika momentum lemah
-  if (momentum < MIN_MOMENTUM_BY_TF[tf] || Math.abs(diff) < latest * 0.00005) {
-    return null;
-  }
+  // Anti-chase: kesan jika tick terakhir melonjak tidak normal (> 65% daripada julat sejarah)
+  const isSpike = Math.abs(delta) > range * 0.65;
 
   // Determine direction purely from live momentum structure
   const direction: Direction = diff > 0 ? 'BUY' : 'SELL';
+
+  // Hysteresis Buffer: jika mahu tukar arah dari sebelum ini, perlukan momentum 1.25x lebih kuat
+  const baseMinMom = MIN_MOMENTUM_BY_TF[tf];
+  const requiredMom = prevDirection && prevDirection !== direction ? baseMinMom * 1.25 : baseMinMom;
+
+  // Tapis pasaran mendatar / flat (anti-chop)
+  if (momentum < requiredMom || Math.abs(diff) < latest * 0.00005) {
+    return null;
+  }
 
   // Semak sokongan 3 tick terakhir supaya bukan satu spike rawak sahaja
   const recentMoves = prices.slice(-4);
@@ -637,7 +726,7 @@ function computeTrendForTF(
     signalType = 'DIRECT';
   }
 
-  return { direction, signalType, momentum, volatility };
+  return { direction, signalType, momentum, volatility, isSpike };
 }
 
 function buildSignalCandidate(
@@ -648,11 +737,14 @@ function buildSignalCandidate(
   momentum: number,
   entry: number,
   ob: OBAnalysis,
+  rrRatio: number,
+  learnBoost: number,
   nowTs: number
 ): Signal {
   const baseDist = SL_DISTANCES[asset][tf];
+  const tpDist = baseDist * rrRatio;
   const slBase = direction === 'BUY' ? entry - baseDist : entry + baseDist;
-  const tpBase = direction === 'BUY' ? entry + baseDist : entry - baseDist;
+  const tpBase = direction === 'BUY' ? entry + tpDist : entry - tpDist;
 
   // Semak konteks Bank OB & HTF sebagai rujukan confluence sahaja (SL kekal standard)
   const matchedZone = direction === 'BUY' ? ob.nearestBuyZone : ob.nearestSellZone;
@@ -673,11 +765,8 @@ function buildSignalCandidate(
     if (htfAligned) obContext += ' + HTF';
   }
 
-  const slActive = slBase;
-  const tpActive = tpBase;
-
-  // Score strictly in 85 - 95%
-  let rawScore = 85 + Math.round(momentum * 5);
+  // Score strictly in 85 - 95%, termasuk bonus daripada pembelajaran Jurnal AI
+  let rawScore = 85 + Math.round(momentum * 5) + learnBoost;
   if (matchedZone && !matchedZone.tested) rawScore += 3;
   else if (matchedZone) rawScore += 1;
   if (htfAligned) rawScore += 2;
@@ -695,8 +784,10 @@ function buildSignalCandidate(
     entry,
     slBase,
     tpBase,
-    slActive,
-    tpActive,
+    slActive: slBase,
+    tpActive: tpBase,
+    rrRatio,
+    breakEvenActive: false,
     obContext,
     obZoneMidpoint: matchedZone ? matchedZone.midpoint : null,
     obZoneTop: matchedZone ? matchedZone.top : null,
@@ -1180,8 +1271,17 @@ export default function App() {
   const [obConfig, setObConfig] = useState<BankOBConfig>(DEFAULT_OB_CONFIG);
   const [showOBModal, setShowOBModal] = useState(false);
 
-  const [signals, setSignals] = useState<Signal[]>([]);
-  const [journal, setJournal] = useState<JournalEntry[]>([]);
+  const [signals, setSignals] = useState<Signal[]>(() => loadLS<Signal[]>(LS_KEYS.signals, []));
+  const [journal, setJournal] = useState<JournalEntry[]>(() => loadLS<JournalEntry[]>(LS_KEYS.journal, []));
+  const [rrRatio, setRrRatio] = useState<number>(() => loadLS<number>(LS_KEYS.rr, 1.5));
+  const [h1GateEnabled, setH1GateEnabled] = useState<boolean>(() => loadLS<boolean>(LS_KEYS.h1Gate, true));
+  const [circuit, setCircuit] = useState<CircuitState>(() =>
+    loadLS<CircuitState>(LS_KEYS.circuit, {
+      consecutiveSL: { BTC: 0, GOLD: 0 },
+      lockedUntil: { BTC: 0, GOLD: 0 },
+    })
+  );
+
   const [autoScan, setAutoScan] = useState<boolean>(true);
   const [lastScanTime, setLastScanTime] = useState<number | null>(null);
   const [scanNote, setScanNote] = useState<string>('Menunggu sekurang-kurangnya 8 titik harga live...');
@@ -1190,14 +1290,21 @@ export default function App() {
 
   // Pending 2x confirmation tracker per asset-TF
   const confirmRef = useRef<Record<string, PendingConfirm>>({});
-  // Cooldown tracker selepas signal ditutup (elak signal baru keluar setiap minit)
-  const cooldownRef = useRef<Record<string, number>>({});
+  // Hysteresis tracker arah terakhir setiap asset-TF (elak signal berkelip)
+  const lastBiasRef = useRef<Record<string, Direction>>({});
+  // Cooldown tracker selepas signal ditutup (persist ke localStorage)
+  const cooldownRef = useRef<Record<string, number>>(loadLS<Record<string, number>>(LS_KEYS.cooldowns, {}));
   // Mesej status setiap slot TF untuk ketelusan kenapa AI belum letak signal
   const slotStatusRef = useRef<Record<string, string>>({});
-  // Latest refs for polling interval without re-creating timers
+  // Latest refs for polling/timer without re-creating intervals
   const btcFeedRef = useRef(btcFeed);
   const goldFeedRef = useRef(goldFeed);
   const obConfigRef = useRef(obConfig);
+  const signalsRef = useRef(signals);
+  const journalRef = useRef(journal);
+  const rrRatioRef = useRef(rrRatio);
+  const h1GateRef = useRef(h1GateEnabled);
+  const circuitRef = useRef(circuit);
 
   useEffect(() => {
     btcFeedRef.current = btcFeed;
@@ -1208,10 +1315,52 @@ export default function App() {
   useEffect(() => {
     obConfigRef.current = obConfig;
   }, [obConfig]);
+  useEffect(() => {
+    signalsRef.current = signals;
+    saveLS(LS_KEYS.signals, signals);
+  }, [signals]);
+  useEffect(() => {
+    journalRef.current = journal;
+    saveLS(LS_KEYS.journal, journal);
+  }, [journal]);
+  useEffect(() => {
+    rrRatioRef.current = rrRatio;
+    saveLS(LS_KEYS.rr, rrRatio);
+  }, [rrRatio]);
+  useEffect(() => {
+    h1GateRef.current = h1GateEnabled;
+    saveLS(LS_KEYS.h1Gate, h1GateEnabled);
+  }, [h1GateEnabled]);
+  useEffect(() => {
+    circuitRef.current = circuit;
+    saveLS(LS_KEYS.circuit, circuit);
+  }, [circuit]);
 
   // Bank OB live analysis for both assets
   const btcOB = useMemo(() => analyzeBankOB(btcFeed.history, obConfig), [btcFeed.history, obConfig]);
   const goldOB = useMemo(() => analyzeBankOB(goldFeed.history, obConfig), [goldFeed.history, obConfig]);
+
+  // Enjin Pembelajaran AI berasaskan rekod Jurnal sebenar
+  const aiLearning = useMemo(() => {
+    const comboStats: Record<string, { total: number; wins: number; winRate: number }> = {};
+    for (const j of journal) {
+      const k = `${j.asset}-${j.tf}-${j.direction}`;
+      if (!comboStats[k]) comboStats[k] = { total: 0, wins: 0, winRate: 0 };
+      comboStats[k].total += 1;
+      if (j.pnlPts > 0) comboStats[k].wins += 1;
+    }
+    Object.values(comboStats).forEach((s) => {
+      s.winRate = s.total > 0 ? Math.round((s.wins / s.total) * 100) : 0;
+    });
+    const blockedCombos = Object.entries(comboStats)
+      .filter(([, s]) => s.total >= AI_LEARN_MIN_TRADES && s.winRate < AI_LEARN_BLOCK_WINRATE)
+      .map(([k, s]) => `${k} (${s.winRate}%)`);
+    return { comboStats, blockedCombos };
+  }, [journal]);
+  const aiLearningRef = useRef(aiLearning);
+  useEffect(() => {
+    aiLearningRef.current = aiLearning;
+  }, [aiLearning]);
 
   // 1-second UI clock for expiry countdowns
   useEffect(() => {
@@ -1294,55 +1443,72 @@ export default function App() {
     };
   }, []);
 
-  // Monitor active signals for TP HIT, SL HIT, EXPIRED, and Bank OB midpoint violations
+  // Helper tunggal untuk rekod trade tutup → Jurnal + Cooldown + Circuit Breaker
+  const recordClosedTrades = useCallback((entries: JournalEntry[]) => {
+    if (entries.length === 0) return;
+
+    setJournal((prev) => {
+      const existingIds = new Set(prev.map((e) => e.id));
+      const fresh = entries.filter((e) => !existingIds.has(e.id));
+      if (fresh.length === 0) return prev;
+      return [...fresh, ...prev];
+    });
+
+    // Update cooldown (persist) & circuit breaker
+    let cdChanged = false;
+    for (const e of entries) {
+      const key = `${e.asset}-${e.tf}`;
+      cooldownRef.current[key] = e.closedAt + COOLDOWN_AFTER_CLOSE_MS[e.tf];
+      delete confirmRef.current[key];
+      cdChanged = true;
+    }
+    if (cdChanged) saveLS(LS_KEYS.cooldowns, cooldownRef.current);
+
+    setCircuit((prev) => {
+      const nextSL = { ...prev.consecutiveSL };
+      const nextLock = { ...prev.lockedUntil };
+      let changed = false;
+      for (const e of entries) {
+        if (e.status === 'SL HIT') {
+          nextSL[e.asset] = (nextSL[e.asset] ?? 0) + 1;
+          changed = true;
+          if (nextSL[e.asset] >= CIRCUIT_BREAKER_SL_LIMIT) {
+            nextLock[e.asset] = e.closedAt + CIRCUIT_BREAKER_LOCK_MS;
+            nextSL[e.asset] = 0;
+          }
+        } else if (e.status === 'TP HIT') {
+          if (nextSL[e.asset] !== 0) {
+            nextSL[e.asset] = 0;
+            changed = true;
+          }
+        }
+      }
+      return changed ? { consecutiveSL: nextSL, lockedUntil: nextLock } : prev;
+    });
+  }, []);
+
+  // Monitor active signals pada setiap tick harga live (TP HIT, SL HIT, AUTO BE, OB Breach)
   useEffect(() => {
+    const currentSignals = signalsRef.current;
+    if (currentSignals.length === 0) return;
+
     const now = Date.now();
-    setSignals((prevSignals) => {
-      if (prevSignals.length === 0) return prevSignals;
-      const remaining: Signal[] = [];
-      const closedEntries: JournalEntry[] = [];
+    const remaining: Signal[] = [];
+    const closedEntries: JournalEntry[] = [];
+    let anyChanged = false;
 
-      for (const sig of prevSignals) {
-        const feed = sig.asset === 'BTC' ? btcFeed : goldFeed;
-        const currentPrice = feed.price;
+    for (const sig of currentSignals) {
+      const feed = sig.asset === 'BTC' ? btcFeed : goldFeed;
+      const currentPrice = feed.price;
 
-        // If feed is OFFLINE or no price yet, freeze signal checks (no fake closes)
-        if (feed.status !== 'LIVE' || currentPrice === null) {
-          remaining.push(sig);
-          continue;
-        }
+      // Check expiry even if feed paused
+      const expired = now >= sig.expiresAt;
 
-        const hitTP = sig.direction === 'BUY' ? currentPrice >= sig.tpActive : currentPrice <= sig.tpActive;
-        const hitSL = sig.direction === 'BUY' ? currentPrice <= sig.slActive : currentPrice >= sig.slActive;
-        const expired = now >= sig.expiresAt;
-
-        // Bank OB midpoint / close violation check: perlukan 3 tick berturut-turut (elak CUT palsu!)
-        let midpointTicks = sig.obMidpointTicks ?? 0;
-        let closeTicks = sig.obCloseTicks ?? 0;
-        if (sig.obZoneMidpoint !== null) {
-          const isMidBreach =
-            sig.direction === 'BUY'
-              ? currentPrice < sig.obZoneMidpoint
-              : currentPrice > sig.obZoneMidpoint;
-          midpointTicks = isMidBreach ? Math.min(OB_BREACH_CONFIRM_TICKS, midpointTicks + 1) : 0;
-        }
-        if (sig.obZoneBottom !== null && sig.obZoneTop !== null) {
-          const isCloseBreach =
-            sig.direction === 'BUY'
-              ? currentPrice < sig.obZoneBottom
-              : currentPrice > sig.obZoneTop;
-          closeTicks = isCloseBreach ? Math.min(OB_BREACH_CONFIRM_TICKS, closeTicks + 1) : 0;
-        }
-        const midpointBreached = midpointTicks >= OB_BREACH_CONFIRM_TICKS;
-        const invalidated = closeTicks >= OB_BREACH_CONFIRM_TICKS;
-
-        if (hitTP || hitSL || expired) {
-          const status: TradeStatus = hitTP ? 'TP HIT' : hitSL ? 'SL HIT' : 'EXPIRED';
-          const closePrice = hitTP ? sig.tpActive : hitSL ? sig.slActive : currentPrice;
+      if (feed.status !== 'LIVE' || currentPrice === null) {
+        if (expired) {
+          anyChanged = true;
+          const closePrice = currentPrice ?? sig.entry;
           const pnlPts = sig.direction === 'BUY' ? closePrice - sig.entry : sig.entry - closePrice;
-          const key = `${sig.asset}-${sig.tf}`;
-          cooldownRef.current[key] = now + COOLDOWN_AFTER_CLOSE_MS[sig.tf];
-          delete confirmRef.current[key];
           closedEntries.push({
             id: `jrn-${sig.id}`,
             asset: sig.asset,
@@ -1355,44 +1521,114 @@ export default function App() {
             sl: sig.slActive,
             tp: sig.tpActive,
             pnlPts,
-            status,
+            status: 'EXPIRED',
             obContext: sig.obContext,
             openedAt: sig.createdAt,
             closedAt: now,
           });
         } else {
-          remaining.push({
-            ...sig,
-            obMidpointBreached: midpointBreached,
-            obInvalidated: invalidated,
-            obMidpointTicks: midpointTicks,
-            obCloseTicks: closeTicks,
-          });
+          remaining.push(sig);
         }
+        continue;
       }
 
-      if (closedEntries.length > 0) {
-        setJournal((jPrev) => [...closedEntries, ...jPrev]);
+      // Auto Break-Even (BE): bila untung cecah +50% ke TP, alih SL ke Entry (Risiko 0!)
+      let slActive = sig.slActive;
+      let breakEvenActive = sig.breakEvenActive ?? false;
+      const tpDist = Math.max(Math.abs(sig.tpActive - sig.entry), 0.0001);
+      const favMove = sig.direction === 'BUY' ? currentPrice - sig.entry : sig.entry - currentPrice;
+      if (!breakEvenActive && favMove >= tpDist * BREAK_EVEN_TRIGGER_RATIO) {
+        breakEvenActive = true;
+        slActive = sig.entry;
+        anyChanged = true;
       }
 
-      return remaining;
-    });
-  }, [btcFeed.lastUpdated, btcFeed.price, btcFeed.status, goldFeed.lastUpdated, goldFeed.price, goldFeed.status]);
+      const hitTP = sig.direction === 'BUY' ? currentPrice >= sig.tpActive : currentPrice <= sig.tpActive;
+      const hitSL = sig.direction === 'BUY' ? currentPrice <= slActive : currentPrice >= slActive;
 
-  // Manual CUT action
-  const handleManualCut = useCallback((sigId: string) => {
-    const now = Date.now();
-    setSignals((prev) => {
-      const target = prev.find((s) => s.id === sigId);
-      if (!target) return prev;
+      // Bank OB midpoint / close violation check: perlukan 3 tick berturut-turut (elak CUT palsu!)
+      let midpointTicks = sig.obMidpointTicks ?? 0;
+      let closeTicks = sig.obCloseTicks ?? 0;
+      if (sig.obZoneMidpoint !== null) {
+        const isMidBreach =
+          sig.direction === 'BUY'
+            ? currentPrice < sig.obZoneMidpoint
+            : currentPrice > sig.obZoneMidpoint;
+        midpointTicks = isMidBreach ? Math.min(OB_BREACH_CONFIRM_TICKS, midpointTicks + 1) : 0;
+      }
+      if (sig.obZoneBottom !== null && sig.obZoneTop !== null) {
+        const isCloseBreach =
+          sig.direction === 'BUY'
+            ? currentPrice < sig.obZoneBottom
+            : currentPrice > sig.obZoneTop;
+        closeTicks = isCloseBreach ? Math.min(OB_BREACH_CONFIRM_TICKS, closeTicks + 1) : 0;
+      }
+      const midpointBreached = midpointTicks >= OB_BREACH_CONFIRM_TICKS;
+      const invalidated = closeTicks >= OB_BREACH_CONFIRM_TICKS;
+
+      if (hitTP || hitSL || expired) {
+        anyChanged = true;
+        const status: TradeStatus = hitTP ? 'TP HIT' : hitSL ? (breakEvenActive ? 'EXPIRED' : 'SL HIT') : 'EXPIRED';
+        const closePrice = hitTP ? sig.tpActive : hitSL ? slActive : currentPrice;
+        const pnlPts = sig.direction === 'BUY' ? closePrice - sig.entry : sig.entry - closePrice;
+        closedEntries.push({
+          id: `jrn-${sig.id}`,
+          asset: sig.asset,
+          tf: sig.tf,
+          direction: sig.direction,
+          signalType: sig.signalType,
+          score: sig.score,
+          entry: sig.entry,
+          close: closePrice,
+          sl: slActive,
+          tp: sig.tpActive,
+          pnlPts,
+          status,
+          obContext: breakEvenActive && hitSL ? `${sig.obContext} (BE Exit)` : sig.obContext,
+          openedAt: sig.createdAt,
+          closedAt: now,
+        });
+      } else {
+        if (
+          midpointTicks !== sig.obMidpointTicks ||
+          closeTicks !== sig.obCloseTicks ||
+          midpointBreached !== sig.obMidpointBreached ||
+          invalidated !== sig.obInvalidated
+        ) {
+          anyChanged = true;
+        }
+        remaining.push({
+          ...sig,
+          slActive,
+          breakEvenActive,
+          obMidpointBreached: midpointBreached,
+          obInvalidated: invalidated,
+          obMidpointTicks: midpointTicks,
+          obCloseTicks: closeTicks,
+        });
+      }
+    }
+
+    if (anyChanged) {
+      setSignals(remaining);
+    }
+    if (closedEntries.length > 0) {
+      recordClosedTrades(closedEntries);
+    }
+  }, [btcFeed.lastUpdated, btcFeed.price, btcFeed.status, goldFeed.lastUpdated, goldFeed.price, goldFeed.status, nowTick, recordClosedTrades]);
+
+  // Manual CUT action (luar updater — 100% pasti masuk Jurnal!)
+  const handleManualCut = useCallback(
+    (sigId: string) => {
+      const target = signalsRef.current.find((s) => s.id === sigId);
+      if (!target) return;
+      const now = Date.now();
       const feed = target.asset === 'BTC' ? btcFeedRef.current : goldFeedRef.current;
       const closePrice = feed.price ?? target.entry;
       const pnlPts = target.direction === 'BUY' ? closePrice - target.entry : target.entry - closePrice;
-      const key = `${target.asset}-${target.tf}`;
-      cooldownRef.current[key] = now + COOLDOWN_AFTER_CLOSE_MS[target.tf];
-      delete confirmRef.current[key];
 
-      setJournal((jPrev) => [
+      setSignals((prev) => prev.filter((s) => s.id !== sigId));
+      recordClosedTrades([
         {
           id: `jrn-${target.id}`,
           asset: target.asset,
@@ -1410,11 +1646,17 @@ export default function App() {
           openedAt: target.createdAt,
           closedAt: now,
         },
-        ...jPrev,
       ]);
+    },
+    [recordClosedTrades]
+  );
 
-      return prev.filter((s) => s.id !== sigId);
-    });
+  // Reset Circuit Breaker manual jika user mahu sambung awal
+  const handleResetCircuit = useCallback((asset: Asset) => {
+    setCircuit((prev) => ({
+      consecutiveSL: { ...prev.consecutiveSL, [asset]: 0 },
+      lockedUntil: { ...prev.lockedUntil, [asset]: 0 },
+    }));
   }, []);
 
   // Manual BIAR action (acknowledges holding current position)
@@ -1432,6 +1674,10 @@ export default function App() {
     const bFeed = btcFeedRef.current;
     const gFeed = goldFeedRef.current;
     const cfg = obConfigRef.current;
+    const currentRR = rrRatioRef.current;
+    const h1Gate = h1GateRef.current;
+    const circ = circuitRef.current;
+    const learning = aiLearningRef.current;
 
     if (bFeed.status !== 'LIVE' && gFeed.status !== 'LIVE') {
       setScanNote('OFFLINE - HARGA BEKU: Scan dihentikan, tiada signal baru dijana.');
@@ -1448,11 +1694,24 @@ export default function App() {
     let confirming = 0;
     let filteredChop = 0;
     let filteredHTF = 0;
+    let filteredLearn = 0;
+    let filteredCircuit = 0;
     let coolingDown = 0;
 
     for (const { asset, feed } of assets) {
       // Never emit signals if asset feed is offline
       if (feed.status !== 'LIVE' || feed.price === null) continue;
+
+      // Circuit Breaker check (3 SL berturut-turut → kunci 30 minit)
+      const lockUntil = circ.lockedUntil[asset] ?? 0;
+      if (now < lockUntil) {
+        filteredCircuit += 3;
+        for (const tf of TIMEFRAMES) {
+          slotStatusRef.current[`${asset}-${tf}`] = `Circuit Breaker aktif (${fmtCountdown(lockUntil, now)}) — rehat selepas ${CIRCUIT_BREAKER_SL_LIMIT} SL berturut-turut`;
+        }
+        continue;
+      }
+
       // History requirement: minimum 8 points
       if (feed.history.length < MIN_HISTORY_FOR_SIGNAL) {
         waitingHistory += 1;
@@ -1460,6 +1719,8 @@ export default function App() {
       }
 
       const ob = analyzeBankOB(feed.history, cfg);
+      // H1 MTF Gate: kira arah H1 terlebih dahulu sebagai penapis utama M5/M15
+      const h1Trend = computeTrendForTF(feed.history, 'H1', lastBiasRef.current[`${asset}-H1`]);
 
       for (const tf of TIMEFRAMES) {
         const key = `${asset}-${tf}`;
@@ -1472,17 +1733,32 @@ export default function App() {
           continue;
         }
 
-        // 2) Tapis pasaran mendatar / chop
-        const trend = computeTrendForTF(feed.history, tf);
+        // 2) Tapis pasaran mendatar / chop + hysteresis buffer
+        const trend = computeTrendForTF(feed.history, tf, lastBiasRef.current[key]);
         if (!trend) {
           filteredChop += 1;
-          // Reset pengesahan jika momentum hilang supaya hanya trend kukuh dikira 2X
           delete confirmRef.current[key];
           slotStatusRef.current[key] = 'Pasaran mendatar / chop — AI tunggu trend jelas';
           continue;
         }
 
-        // 3) Jangan lawan arah HTF (Bank OB MTF Bias)
+        // 2b) Anti-chase spike filter: elak entry semasa lonjakan tick abnormal
+        if (trend.isSpike) {
+          filteredChop += 1;
+          delete confirmRef.current[key];
+          slotStatusRef.current[key] = 'Lonjakan spike dikesan — tunggu retest/pullback stabil';
+          continue;
+        }
+
+        // 3) H1 MTF Gate: M5 & M15 mesti searah dengan H1 (jika aktif)
+        if (h1Gate && tf !== 'H1' && h1Trend && h1Trend.direction !== trend.direction) {
+          filteredHTF += 1;
+          delete confirmRef.current[key];
+          slotStatusRef.current[key] = `Ditapis H1 Gate: ${tf} ${trend.direction} lawan H1 ${h1Trend.direction}`;
+          continue;
+        }
+
+        // 3b) Jangan lawan arah Bank OB HTF Bias
         const againstHTF =
           (trend.direction === 'BUY' && ob.htfBias === 'BEARISH') ||
           (trend.direction === 'SELL' && ob.htfBias === 'BULLISH');
@@ -1509,6 +1785,18 @@ export default function App() {
           continue;
         }
 
+        // 4b) Pembelajaran AI daripada Jurnal: sekat kombinasi jika win rate rendah (<45% selepas >=4 trade)
+        const comboKey = `${asset}-${tf}-${trend.direction}`;
+        const comboStat = learning.comboStats[comboKey];
+        if (comboStat && comboStat.total >= AI_LEARN_MIN_TRADES && comboStat.winRate < AI_LEARN_BLOCK_WINRATE) {
+          filteredLearn += 1;
+          delete confirmRef.current[key];
+          slotStatusRef.current[key] = `Disekat AI Learning: win rate ${comboStat.winRate}% (${comboStat.wins}/${comboStat.total})`;
+          continue;
+        }
+        const learnBoost =
+          comboStat && comboStat.total >= AI_LEARN_MIN_TRADES && comboStat.winRate >= 65 ? 2 : 0;
+
         // 5) Pengesahan 2X berturut-turut
         const prevConf = confirmRef.current[key];
         let newCount = 1;
@@ -1522,6 +1810,7 @@ export default function App() {
         };
 
         if (newCount >= 2) {
+          lastBiasRef.current[key] = trend.direction;
           slotStatusRef.current[key] = 'CONFIRMED 2X • Setup kukuh disahkan';
           candidates.push(
             buildSignalCandidate(
@@ -1532,6 +1821,8 @@ export default function App() {
               trend.momentum,
               feed.price,
               ob,
+              currentRR,
+              learnBoost,
               now
             )
           );
@@ -1561,16 +1852,16 @@ export default function App() {
     });
 
     if (addedCount > 0) {
-      setScanNote(`Sah! ${addedCount} signal berkualiti CONFIRMED 2X ditambah (tapis anti-chop + HTF).`);
+      setScanNote(`Sah! ${addedCount} signal CONFIRMED 2X (R:R 1:${currentRR} • H1 Gate ${h1Gate ? 'ON' : 'OFF'}).`);
     } else if (waitingHistory > 0 && confirming === 0 && filteredChop === 0) {
       setScanNote(
         `Mengumpul sejarah live (${Math.min(bFeed.history.length, gFeed.history.length)}/${MIN_HISTORY_FOR_SIGNAL} titik minimum)...`
       );
     } else if (confirming > 0) {
       setScanNote(`Sedang mengesahkan ${confirming} TF (1/2) — AI tunggu Confirm 2X sebelum papar.`);
-    } else if (coolingDown > 0 || filteredChop > 0 || filteredHTF > 0) {
+    } else if (filteredCircuit > 0 || filteredLearn > 0 || coolingDown > 0 || filteredChop > 0 || filteredHTF > 0) {
       setScanNote(
-        `Tapisan aktif: ${filteredChop} mendatar/chop, ${filteredHTF} lawan HTF/OB, ${coolingDown} cooldown. Tiada signal dipaksa.`
+        `Tapisan: ${filteredChop} chop/spike, ${filteredHTF} HTF/OB, ${filteredLearn} AI-Learn, ${coolingDown} cooldown${filteredCircuit > 0 ? ', Circuit Breaker ON' : ''}.`
       );
     } else {
       setScanNote('Semua slot aktif telah dipenuhi atau tiada setup baharu yang betul-betul confirm.');
@@ -1598,6 +1889,18 @@ export default function App() {
       return { label: 'BIAR DULU', lossPct: 0, pnlPts: 0, reason: 'Harga beku', inGrace: false };
     }
     const pnlPts = sig.direction === 'BUY' ? currentPrice - sig.entry : sig.entry - currentPrice;
+
+    // Jika Auto Break-Even aktif, SL sudah berada di Entry → risiko 0!
+    if (sig.breakEvenActive) {
+      return {
+        label: 'BIAR DULU',
+        lossPct: 0,
+        pnlPts,
+        reason: 'Auto Break-Even AKTIF — SL di Entry (Risiko 0)',
+        inGrace: false,
+      };
+    }
+
     const slDistance = Math.max(Math.abs(sig.entry - sig.slActive), 0.0001);
     const lossPct = pnlPts < 0 ? Math.min(100, (Math.abs(pnlPts) / slDistance) * 100) : 0;
 
@@ -1785,11 +2088,21 @@ export default function App() {
             <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-sky-500/15 text-sky-300">
               {sig.signalType}
             </span>
+            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-800/90 text-slate-300 font-mono-num">
+              1:{sig.rrRatio ?? 1}
+            </span>
           </div>
-          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 flex items-center gap-1">
-            <CheckCircle2 className="w-3 h-3" />
-            CONFIRMED 2X
-          </span>
+          <div className="flex items-center gap-1.5">
+            {sig.breakEvenActive && (
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-400/50">
+                BE AKTIF
+              </span>
+            )}
+            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 flex items-center gap-1">
+              <CheckCircle2 className="w-3 h-3" />
+              CONFIRMED 2X
+            </span>
+          </div>
         </div>
 
         {/* Prices Grid */}
@@ -1800,9 +2113,11 @@ export default function App() {
               {fmtPrice(asset, sig.entry)}
             </div>
           </div>
-          <div className="rounded-lg bg-slate-900/90 border border-rose-500/30 p-2">
-            <div className="text-[10px] text-rose-400 uppercase font-semibold">SL</div>
-            <div className="font-mono-num font-bold text-rose-300 mt-0.5">
+          <div className={`rounded-lg bg-slate-900/90 p-2 border ${sig.breakEvenActive ? 'border-amber-400/50' : 'border-rose-500/30'}`}>
+            <div className={`text-[10px] uppercase font-semibold ${sig.breakEvenActive ? 'text-amber-300' : 'text-rose-400'}`}>
+              {sig.breakEvenActive ? 'SL (BE)' : 'SL'}
+            </div>
+            <div className={`font-mono-num font-bold mt-0.5 ${sig.breakEvenActive ? 'text-amber-200' : 'text-rose-300'}`}>
               {fmtPrice(asset, sig.slActive)}
             </div>
           </div>
@@ -2074,40 +2389,123 @@ export default function App() {
         </section>
 
         {/* ================================================================ */}
-        {/* SCAN CONTROLS & SL MODE BAR                                      */}
+        {/* SCAN CONTROLS, R:R, H1 GATE, SESSION & CIRCUIT BREAKER           */}
         {/* ================================================================ */}
-        <section className="rounded-xl bg-[#0e1526] border border-slate-800 p-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={runScanAllTF}
-              className="px-4 py-2 rounded-lg bg-gradient-to-r from-orange-500 to-yellow-500 hover:brightness-110 active:scale-[0.98] text-slate-950 font-extrabold text-xs sm:text-sm flex items-center gap-2 shadow-md transition cursor-pointer"
-            >
-              <Target className="w-4 h-4" />
-              SCAN SEMUA TF
-            </button>
+        {(() => {
+          const session = getTradingSession(nowTick);
+          const btcLocked = nowTick < (circuit.lockedUntil.BTC ?? 0);
+          const goldLocked = nowTick < (circuit.lockedUntil.GOLD ?? 0);
+          return (
+            <section className="rounded-xl bg-[#0e1526] border border-slate-800 p-3.5 flex flex-col gap-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={runScanAllTF}
+                    className="px-4 py-2 rounded-lg bg-gradient-to-r from-orange-500 to-yellow-500 hover:brightness-110 active:scale-[0.98] text-slate-950 font-extrabold text-xs sm:text-sm flex items-center gap-2 shadow-md transition cursor-pointer"
+                  >
+                    <Target className="w-4 h-4" />
+                    SCAN SEMUA TF
+                  </button>
 
-            <button
-              onClick={() => setAutoScan((v) => !v)}
-              className={`px-3.5 py-2 rounded-lg font-bold text-xs sm:text-sm border transition flex items-center gap-1.5 cursor-pointer ${
-                autoScan
-                  ? 'bg-emerald-500/20 border-emerald-500/70 text-emerald-300'
-                  : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-              }`}
-            >
-              <span
-                className={`w-2 h-2 rounded-full ${autoScan ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`}
-              />
-              AUTO SCAN: {autoScan ? 'ON' : 'OFF'}
-            </button>
-          </div>
+                  <button
+                    onClick={() => setAutoScan((v) => !v)}
+                    className={`px-3.5 py-2 rounded-lg font-bold text-xs sm:text-sm border transition flex items-center gap-1.5 cursor-pointer ${
+                      autoScan
+                        ? 'bg-emerald-500/20 border-emerald-500/70 text-emerald-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full ${autoScan ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`}
+                    />
+                    AUTO SCAN: {autoScan ? 'ON' : 'OFF'}
+                  </button>
 
-          <div className="text-[11px] sm:text-xs text-slate-400 flex flex-col sm:items-end">
-            <span className="font-semibold text-slate-200">
-              Aktif: {signals.length}/{MAX_ACTIVE_SIGNALS} Signal • Imbasan terakhir: {fmtTime(lastScanTime)}
-            </span>
-            <span className="text-slate-400">{scanNote}</span>
-          </div>
-        </section>
+                  <div className="flex items-center rounded-lg bg-slate-900 border border-slate-700 p-0.5 text-[11px] font-bold">
+                    <span className="px-2 text-slate-400">R:R</span>
+                    {RR_OPTIONS.map((r) => (
+                      <button
+                        key={r}
+                        onClick={() => setRrRatio(r)}
+                        className={`px-2 py-1 rounded-md transition cursor-pointer ${
+                          rrRatio === r
+                            ? 'bg-sky-500 text-slate-950'
+                            : 'text-slate-300 hover:bg-slate-800'
+                        }`}
+                      >
+                        1:{r}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    onClick={() => setH1GateEnabled((v) => !v)}
+                    className={`px-3 py-2 rounded-lg font-bold text-xs border transition cursor-pointer ${
+                      h1GateEnabled
+                        ? 'bg-sky-500/20 border-sky-400/70 text-sky-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700'
+                    }`}
+                    title="Jika ON, signal M5 dan M15 mesti searah dengan trend H1"
+                  >
+                    H1 GATE: {h1GateEnabled ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+
+                <div className="text-[11px] sm:text-xs text-slate-400 flex flex-col sm:items-end gap-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                        session.quality === 'TINGGI'
+                          ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-300'
+                          : session.quality === 'RENDAH'
+                            ? 'bg-rose-500/15 border-rose-500/50 text-rose-300'
+                            : 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                      }`}
+                    >
+                      {session.label}
+                    </span>
+                    <span className="font-semibold text-slate-200">
+                      Aktif: {signals.length}/{MAX_ACTIVE_SIGNALS} • {fmtTime(lastScanTime)}
+                    </span>
+                  </div>
+                  <span className="text-slate-400">{scanNote}</span>
+                </div>
+              </div>
+
+              {(btcLocked || goldLocked || aiLearning.blockedCombos.length > 0) && (
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
+                  {btcLocked && (
+                    <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300">
+                      <span>Circuit Breaker BTC: {fmtCountdown(circuit.lockedUntil.BTC, nowTick)}</span>
+                      <button
+                        onClick={() => handleResetCircuit('BTC')}
+                        className="underline font-bold hover:text-white cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  )}
+                  {goldLocked && (
+                    <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300">
+                      <span>Circuit Breaker GOLD: {fmtCountdown(circuit.lockedUntil.GOLD, nowTick)}</span>
+                      <button
+                        onClick={() => handleResetCircuit('GOLD')}
+                        className="underline font-bold hover:text-white cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  )}
+                  {aiLearning.blockedCombos.length > 0 && (
+                    <span className="px-2.5 py-1 rounded-lg bg-sky-500/10 border border-sky-500/30 text-sky-300">
+                      AI Learning sekat: {aiLearning.blockedCombos.join(', ')}
+                    </span>
+                  )}
+                </div>
+              )}
+            </section>
+          );
+        })()}
 
         {/* ================================================================ */}
         {/* SIGNALS: 2 COLUMNS — LEFT BTC (ORANGE), RIGHT GOLD (YELLOW)      */}
@@ -2226,17 +2624,30 @@ export default function App() {
 
           {/* Complete Journal Table */}
           <div className="mt-2">
-            <div className="flex items-center justify-between mb-2">
-              <h3 className="text-sm font-bold text-slate-200">
-                Jurnal Lengkap ({filteredJournal.length})
-              </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-bold text-slate-200">
+                  Jurnal Lengkap ({filteredJournal.length})
+                </h3>
+                <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                  Auto-Simpan Kekal
+                </span>
+              </div>
               {journal.length > 0 && (
-                <button
-                  onClick={() => setJournal([])}
-                  className="text-[11px] text-slate-400 hover:text-rose-400 transition cursor-pointer"
-                >
-                  Kosongkan Jurnal
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    onClick={() => exportJournalCSV(filteredJournal)}
+                    className="text-[11px] font-semibold text-sky-400 hover:text-sky-300 transition cursor-pointer"
+                  >
+                    Export CSV
+                  </button>
+                  <button
+                    onClick={() => setJournal([])}
+                    className="text-[11px] text-slate-400 hover:text-rose-400 transition cursor-pointer"
+                  >
+                    Kosongkan Jurnal
+                  </button>
+                </div>
               )}
             </div>
 

@@ -30,7 +30,6 @@ type Direction = 'BUY' | 'SELL';
 type SignalType = 'Pullback' | 'DIRECT' | 'RSS';
 type ZoneSource = 'Wick' | 'Body';
 type HTFResolution = '1 hour' | '4 hours' | '1 day';
-type SLMode = 'OB_NIPIS' | 'STANDARD';
 type TradeStatus = 'TP HIT' | 'SL HIT' | 'CUT MANUAL' | 'EXPIRED';
 type AIAdvice = 'BIAR DULU' | 'BERSEDIA CUT' | 'CUT SEKARANG';
 
@@ -122,9 +121,6 @@ interface Signal {
   tpBase: number;
   slActive: number;
   tpActive: number;
-  slNipis: number | null;
-  slModeUsed: SLMode;
-  riskSavedPct: number;
   obContext: string;
   obZoneMidpoint: number | null;
   obZoneTop: number | null;
@@ -152,7 +148,6 @@ interface JournalEntry {
   tp: number;
   pnlPts: number;
   status: TradeStatus;
-  slMode: SLMode;
   obContext: string;
   openedAt: number;
   closedAt: number;
@@ -653,53 +648,33 @@ function buildSignalCandidate(
   momentum: number,
   entry: number,
   ob: OBAnalysis,
-  slMode: SLMode,
   nowTs: number
 ): Signal {
   const baseDist = SL_DISTANCES[asset][tf];
   const slBase = direction === 'BUY' ? entry - baseDist : entry + baseDist;
   const tpBase = direction === 'BUY' ? entry + baseDist : entry - baseDist;
 
-  // Check Bank OB confluence & calculate SL Nipis OB for minimal loss
+  // Semak konteks Bank OB & HTF sebagai rujukan confluence sahaja (SL kekal standard)
   const matchedZone = direction === 'BUY' ? ob.nearestBuyZone : ob.nearestSellZone;
   const htfAligned =
     (direction === 'BUY' && ob.htfBias === 'BULLISH') ||
     (direction === 'SELL' && ob.htfBias === 'BEARISH');
 
-  let slNipis: number | null = null;
-  let riskSavedPct = 0;
   let obContext = 'Tiada OB Segar';
-
   if (matchedZone) {
-    const buffer = baseDist * 0.22; // Ruang bernafas supaya tidak mudah kena CUT oleh noise
-    if (direction === 'BUY') {
-      const candidateSL = matchedZone.bottom - buffer;
-      const dist = entry - candidateSL;
-      // Hanya guna SL Nipis jika jarak antara 55% - 85% SL asas (elak SL terlalu sempit)
-      if (dist >= baseDist * 0.55 && dist <= baseDist * 0.85) {
-        slNipis = candidateSL;
-      } else {
-        slNipis = entry - baseDist * 0.72;
-      }
-      riskSavedPct = Math.round(((baseDist - (entry - slNipis)) / baseDist) * 100);
-      obContext = matchedZone.tested ? 'Tested Buy Zone' : 'Fresh Buy Zone';
-    } else {
-      const candidateSL = matchedZone.top + buffer;
-      const dist = candidateSL - entry;
-      if (dist >= baseDist * 0.55 && dist <= baseDist * 0.85) {
-        slNipis = candidateSL;
-      } else {
-        slNipis = entry + baseDist * 0.72;
-      }
-      riskSavedPct = Math.round(((baseDist - (slNipis - entry)) / baseDist) * 100);
-      obContext = matchedZone.tested ? 'Tested Sell Zone' : 'Fresh Sell Zone';
-    }
+    obContext =
+      direction === 'BUY'
+        ? matchedZone.tested
+          ? 'Tested Buy Zone'
+          : 'Fresh Buy Zone'
+        : matchedZone.tested
+          ? 'Tested Sell Zone'
+          : 'Fresh Sell Zone';
     if (htfAligned) obContext += ' + HTF';
   }
 
-  const useNipis = slMode === 'OB_NIPIS' && slNipis !== null;
-  const slActive = useNipis && slNipis !== null ? slNipis : slBase;
-  const tpActive = tpBase; // Keep full TP distance for sharper R:R when SL is thin!
+  const slActive = slBase;
+  const tpActive = tpBase;
 
   // Score strictly in 85 - 95%
   let rawScore = 85 + Math.round(momentum * 5);
@@ -722,9 +697,6 @@ function buildSignalCandidate(
     tpBase,
     slActive,
     tpActive,
-    slNipis,
-    slModeUsed: useNipis ? 'OB_NIPIS' : 'STANDARD',
-    riskSavedPct: Math.max(0, riskSavedPct),
     obContext,
     obZoneMidpoint: matchedZone ? matchedZone.midpoint : null,
     obZoneTop: matchedZone ? matchedZone.top : null,
@@ -1207,7 +1179,6 @@ export default function App() {
 
   const [obConfig, setObConfig] = useState<BankOBConfig>(DEFAULT_OB_CONFIG);
   const [showOBModal, setShowOBModal] = useState(false);
-  const [slMode, setSlMode] = useState<SLMode>('OB_NIPIS');
 
   const [signals, setSignals] = useState<Signal[]>([]);
   const [journal, setJournal] = useState<JournalEntry[]>([]);
@@ -1227,7 +1198,6 @@ export default function App() {
   const btcFeedRef = useRef(btcFeed);
   const goldFeedRef = useRef(goldFeed);
   const obConfigRef = useRef(obConfig);
-  const slModeRef = useRef(slMode);
 
   useEffect(() => {
     btcFeedRef.current = btcFeed;
@@ -1238,9 +1208,6 @@ export default function App() {
   useEffect(() => {
     obConfigRef.current = obConfig;
   }, [obConfig]);
-  useEffect(() => {
-    slModeRef.current = slMode;
-  }, [slMode]);
 
   // Bank OB live analysis for both assets
   const btcOB = useMemo(() => analyzeBankOB(btcFeed.history, obConfig), [btcFeed.history, obConfig]);
@@ -1389,7 +1356,6 @@ export default function App() {
             tp: sig.tpActive,
             pnlPts,
             status,
-            slMode: sig.slModeUsed,
             obContext: sig.obContext,
             openedAt: sig.createdAt,
             closedAt: now,
@@ -1440,7 +1406,6 @@ export default function App() {
           tp: target.tpActive,
           pnlPts,
           status: 'CUT MANUAL',
-          slMode: target.slModeUsed,
           obContext: target.obContext,
           openedAt: target.createdAt,
           closedAt: now,
@@ -1467,7 +1432,6 @@ export default function App() {
     const bFeed = btcFeedRef.current;
     const gFeed = goldFeedRef.current;
     const cfg = obConfigRef.current;
-    const mode = slModeRef.current;
 
     if (bFeed.status !== 'LIVE' && gFeed.status !== 'LIVE') {
       setScanNote('OFFLINE - HARGA BEKU: Scan dihentikan, tiada signal baru dijana.');
@@ -1568,7 +1532,6 @@ export default function App() {
               trend.momentum,
               feed.price,
               ob,
-              mode,
               now
             )
           );
@@ -1838,9 +1801,7 @@ export default function App() {
             </div>
           </div>
           <div className="rounded-lg bg-slate-900/90 border border-rose-500/30 p-2">
-            <div className="text-[10px] text-rose-400 uppercase font-semibold">
-              SL {sig.slModeUsed === 'OB_NIPIS' ? 'Nipis OB' : 'Std'}
-            </div>
+            <div className="text-[10px] text-rose-400 uppercase font-semibold">SL</div>
             <div className="font-mono-num font-bold text-rose-300 mt-0.5">
               {fmtPrice(asset, sig.slActive)}
             </div>
@@ -1863,24 +1824,15 @@ export default function App() {
           </div>
         </div>
 
-        {/* Bank OB by Ariffin Confluence & SL Nipis Strip */}
+        {/* Bank OB by Ariffin Confluence Strip */}
         <div className="rounded-lg bg-slate-900/80 border border-slate-800 px-2.5 py-2 text-[11px] flex flex-col gap-1">
           <div className="flex flex-wrap items-center justify-between gap-1">
             <span className="font-semibold text-sky-300 flex items-center gap-1">
               <Layers className="w-3.5 h-3.5" />
               Bank OB: {sig.obContext}
             </span>
-            {sig.riskSavedPct > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-semibold text-[10px]">
-                Jimat Risiko -{sig.riskSavedPct}%
-              </span>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[10px] text-slate-400 font-mono-num">
-            <span>SL Std: {fmtPrice(asset, sig.slBase)}</span>
-            {sig.slNipis !== null && <span>SL OB: {fmtPrice(asset, sig.slNipis)}</span>}
             {sig.obZoneMidpoint !== null && (
-              <span className={sig.obMidpointBreached ? 'text-rose-400 font-bold' : 'text-slate-300'}>
+              <span className={`font-mono-num text-[10px] ${sig.obMidpointBreached ? 'text-rose-400 font-bold' : 'text-slate-300'}`}>
                 Mid OB: {fmtPrice(asset, sig.obZoneMidpoint)}
                 {sig.obMidpointBreached ? ' (PECAH)' : ''}
               </span>
@@ -1980,7 +1932,7 @@ export default function App() {
                   AI TRADING ASSISTANT
                 </h1>
                 <p className="text-[11px] sm:text-xs text-slate-400">
-                  Live BTC &amp; GOLD XAU • Integrasi <span className="text-sky-400 font-semibold">Bank OB by Ariffin</span> (Setup Tajam &amp; SL Nipis)
+                  Live BTC &amp; GOLD XAU • Integrasi <span className="text-sky-400 font-semibold">Bank OB by Ariffin</span> (SL/TP Standard)
                 </p>
               </div>
             </div>
@@ -2147,19 +2099,6 @@ export default function App() {
               />
               AUTO SCAN: {autoScan ? 'ON' : 'OFF'}
             </button>
-
-            <button
-              onClick={() => setSlMode((m) => (m === 'OB_NIPIS' ? 'STANDARD' : 'OB_NIPIS'))}
-              className={`px-3 py-2 rounded-lg font-bold text-xs border transition flex items-center gap-1.5 cursor-pointer ${
-                slMode === 'OB_NIPIS'
-                  ? 'bg-sky-500/20 border-sky-400/70 text-sky-300'
-                  : 'bg-slate-800 border-slate-700 text-slate-300'
-              }`}
-              title="Tukar antara SL Nipis berasaskan zon Bank OB atau SL Standard"
-            >
-              <Layers className="w-3.5 h-3.5" />
-              {slMode === 'OB_NIPIS' ? 'SL NIPIS (BANK OB)' : 'SL STANDARD'}
-            </button>
           </div>
 
           <div className="text-[11px] sm:text-xs text-slate-400 flex flex-col sm:items-end">
@@ -2312,7 +2251,7 @@ export default function App() {
                     <th className="py-2.5 px-3">Entry → Close</th>
                     <th className="py-2.5 px-3">PnL</th>
                     <th className="py-2.5 px-3">Status</th>
-                    <th className="py-2.5 px-3">SL Mode / OB</th>
+                    <th className="py-2.5 px-3">Konteks OB</th>
                     <th className="py-2.5 px-3">Masa</th>
                   </tr>
                 </thead>
@@ -2368,7 +2307,7 @@ export default function App() {
                           </span>
                         </td>
                         <td className="py-2.5 px-3 text-[11px] text-slate-400">
-                          {j.slMode === 'OB_NIPIS' ? 'SL Nipis OB' : 'SL Std'} • {j.obContext}
+                          {j.obContext}
                         </td>
                         <td className="py-2.5 px-3 font-mono-num text-slate-400 text-[11px]">
                           {fmtTime(j.closedAt)}
@@ -2399,7 +2338,7 @@ export default function App() {
             <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
               <div>
                 <h2 className="text-base font-bold text-white">Bank OB by Ariffin</h2>
-                <p className="text-[11px] text-slate-400">Inputs • Konfigurasi Setup Tajam &amp; SL Nipis</p>
+                <p className="text-[11px] text-slate-400">Inputs • Zon Struktur, Tahap Mendatar &amp; MTF</p>
               </div>
               <button
                 onClick={() => setShowOBModal(false)}

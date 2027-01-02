@@ -30,7 +30,7 @@ type Direction = 'BUY' | 'SELL';
 type SignalType = 'Pullback' | 'DIRECT' | 'RSS';
 type ZoneSource = 'Wick' | 'Body';
 type HTFResolution = '1 hour' | '4 hours' | '1 day';
-type TradeStatus = 'TP HIT' | 'SL HIT' | 'CUT MANUAL' | 'BE EXIT';
+type TradeStatus = 'TP HIT' | 'SL HIT' | 'CUT MANUAL' | 'BE EXIT' | 'PROFIT LOCK';
 type AIAdvice = 'BIAR DULU' | 'BERSEDIA CUT' | 'CUT SEKARANG';
 
 interface PricePoint {
@@ -155,6 +155,7 @@ interface Signal {
   beTriggerPrice: number; // 50% daripada TP1 → aktifkan BE (SL = Entry)
   rrRatio: number;
   breakEvenActive: boolean;
+  profitLockActive?: boolean;
   setupTags: string[]; // SBR Flip / RBS Flip / TL Break & Retest / Bearish Engulfing / Bullish Engulfing
   obContext: string;
   obZoneMidpoint: number | null;
@@ -205,7 +206,7 @@ const MAX_ACTIVE_SIGNALS = 6;
 const POLL_INTERVAL_MS = 3000;
 const AUTO_SCAN_INTERVAL_MS = 20000; // Imbas setiap 20s (elak signal bertukar setiap minit)
 const OB_BREACH_CONFIRM_TICKS = 3; // Perlu 3 tick berturut-turut sebelum dianggap pecah zon OB
-const CIRCUIT_BREAKER_SL_LIMIT = 3; // 3 SL berturut-turut → kunci auto-scan aset 30 minit
+const CIRCUIT_BREAKER_SL_LIMIT = 2; // 2 rugi berturut-turut (SL / CUT rugi) → kunci auto-scan aset 30 minit
 const CIRCUIT_BREAKER_LOCK_MS = 30 * 60 * 1000;
 const BE_TP1_HALF_RATIO = 0.5; // Bila harga capai separuh (50%) TP1 → alih SL ke Entry (Risiko 0)
 const AI_LEARN_MIN_TRADES = 4; // Minimum trade sebelum AI mula belajar/tapis kombinasi
@@ -1867,14 +1868,14 @@ export default function App() {
       const nextLock = { ...prev.lockedUntil };
       let changed = false;
       for (const e of entries) {
-        if (e.status === 'SL HIT') {
+        if (e.pnlPts < 0 || e.status === 'SL HIT') {
           nextSL[e.asset] = (nextSL[e.asset] ?? 0) + 1;
           changed = true;
           if (nextSL[e.asset] >= CIRCUIT_BREAKER_SL_LIMIT) {
             nextLock[e.asset] = e.closedAt + CIRCUIT_BREAKER_LOCK_MS;
             nextSL[e.asset] = 0;
           }
-        } else if (e.status === 'TP HIT') {
+        } else if (e.status === 'TP HIT' || e.status === 'PROFIT LOCK') {
           if (nextSL[e.asset] !== 0) {
             nextSL[e.asset] = 0;
             changed = true;
@@ -1885,7 +1886,7 @@ export default function App() {
     });
   }, []);
 
-  // Monitor active signals pada setiap tick harga live (TP HIT, SL HIT, AUTO BE @ 50% TP1, OB Breach)
+  // Monitor active signals pada setiap tick harga live (TP HIT, SL HIT, AUTO BE @ 50% TP1, PROFIT LOCK @ TP1)
   useEffect(() => {
     const currentSignals = signalsRef.current;
     if (currentSignals.length === 0) return;
@@ -1905,15 +1906,23 @@ export default function App() {
         continue;
       }
 
-      // Auto Break-Even (BE): bila TP1 dah capai separuh (50% TP1), alih SL ke Entry (Risiko 0!)
+      // Stage 1 Auto Break-Even (BE): bila TP1 dah capai separuh (50% TP1), alih SL ke Entry (Risiko 0!)
+      // Stage 2 Auto Profit Lock: bila TP1 penuh kena, kunci untung +25% TP1 supaya untung tak hilang jadi 0!
       let slActive = sig.slActive;
       let breakEvenActive = sig.breakEvenActive ?? false;
+      let profitLockActive = sig.profitLockActive ?? false;
       const tp1Val = sig.tp1 ?? (sig.entry + sig.tpActive) / 2;
       const tp1Dist = Math.max(Math.abs(tp1Val - sig.entry), 0.0001);
       const favMove = sig.direction === 'BUY' ? currentPrice - sig.entry : sig.entry - currentPrice;
       if (!breakEvenActive && favMove >= tp1Dist * BE_TP1_HALF_RATIO) {
         breakEvenActive = true;
         slActive = sig.entry;
+        anyChanged = true;
+      }
+      if (breakEvenActive && !profitLockActive && favMove >= tp1Dist) {
+        profitLockActive = true;
+        const lockDist = tp1Dist * 0.25;
+        slActive = sig.direction === 'BUY' ? sig.entry + lockDist : sig.entry - lockDist;
         anyChanged = true;
       }
 
@@ -1942,7 +1951,13 @@ export default function App() {
 
       if (hitTP || hitSL) {
         anyChanged = true;
-        const status: TradeStatus = hitTP ? 'TP HIT' : breakEvenActive ? 'BE EXIT' : 'SL HIT';
+        const status: TradeStatus = hitTP
+          ? 'TP HIT'
+          : profitLockActive
+            ? 'PROFIT LOCK'
+            : breakEvenActive
+              ? 'BE EXIT'
+              : 'SL HIT';
         const closePrice = hitTP ? sig.tpActive : slActive;
         const pnlPts = sig.direction === 'BUY' ? closePrice - sig.entry : sig.entry - closePrice;
         closedEntries.push({
@@ -1958,7 +1973,12 @@ export default function App() {
           tp: sig.tpActive,
           pnlPts,
           status,
-          obContext: breakEvenActive && hitSL ? `${sig.obContext} (BE Exit)` : sig.obContext,
+          obContext:
+            profitLockActive && hitSL
+              ? `${sig.obContext} (Profit Lock)`
+              : breakEvenActive && hitSL
+                ? `${sig.obContext} (BE Exit)`
+                : sig.obContext,
           openedAt: sig.createdAt,
           closedAt: now,
         });
@@ -1967,7 +1987,8 @@ export default function App() {
           midpointTicks !== sig.obMidpointTicks ||
           closeTicks !== sig.obCloseTicks ||
           midpointBreached !== sig.obMidpointBreached ||
-          invalidated !== sig.obInvalidated
+          invalidated !== sig.obInvalidated ||
+          profitLockActive !== (sig.profitLockActive ?? false)
         ) {
           anyChanged = true;
         }
@@ -1975,6 +1996,7 @@ export default function App() {
           ...sig,
           slActive,
           breakEvenActive,
+          profitLockActive,
           obMidpointBreached: midpointBreached,
           obInvalidated: invalidated,
           obMidpointTicks: midpointTicks,
@@ -2098,6 +2120,10 @@ export default function App() {
       const macro = computeMacroTrend(macroHistoryRef.current[asset], feed.history, asset);
       // H1 MTF Gate: kira arah H1 terlebih dahulu sebagai penapis utama M5/M15
       const h1Trend = computeTrendForTF(feed.history, 'H1', lastBiasRef.current[`${asset}-H1`], asset);
+      // H1 AKTIF ANCHOR: jika H1 sedang berjalan (cth: H1 SELL), M5/M15 DILARANG buka arah lawan (BUY)!
+      const activeH1 = signalsRef.current.find((s) => s.asset === asset && s.tf === 'H1');
+      const activeAssetSignals = signalsRef.current.filter((s) => s.asset === asset);
+      const minStackDist = SL_DISTANCES[asset].H1 * 0.15;
 
       for (const tf of TIMEFRAMES) {
         const key = `${asset}-${tf}`;
@@ -2127,7 +2153,43 @@ export default function App() {
           continue;
         }
 
-        // 2c) Macro EMA Trend Gate: halang BUY bila SELL masih kuat (dan sebaliknya)
+        // 2c) HARD-LOCK: jangan sekali-kali buka M5/M15 lawan signal H1 yang sedang AKTIF!
+        if (tf !== 'H1' && activeH1 && activeH1.direction !== trend.direction) {
+          filteredHTF += 1;
+          delete confirmRef.current[key];
+          slotStatusRef.current[key] = `Dikunci H1 Aktif: ${trend.direction} disekat sebab H1 ${activeH1.direction} sedang jalan`;
+          continue;
+        }
+
+        // 2d) Anti-Stacking: jangan buka entry baru terlalu dekat dengan entry aktif lain pada aset sama
+        const tooCloseToActive = activeAssetSignals.some(
+          (s) => s.tf !== tf && Math.abs(feed.price! - s.entry) < minStackDist
+        );
+        if (tooCloseToActive) {
+          filteredChop += 1;
+          delete confirmRef.current[key];
+          slotStatusRef.current[key] = `Anti-Stacking: harga terlalu dekat entry ${asset} lain yang aktif`;
+          continue;
+        }
+
+        // 2e) Wajib pengesahan Price Action sebenar untuk M5 & M15 (buang entry lemah tanpa tag!)
+        const hasBullPA =
+          pa.sbrRbs.type === 'RBS_FLIP' ||
+          pa.trendline.type === 'BULLISH_TL_RETEST' ||
+          pa.engulfing.type === 'BULLISH_ENGULFING';
+        const hasBearPA =
+          pa.sbrRbs.type === 'SBR_FLIP' ||
+          pa.trendline.type === 'BEARISH_TL_RETEST' ||
+          pa.engulfing.type === 'BEARISH_ENGULFING';
+        const hasMatchingPA = trend.direction === 'BUY' ? hasBullPA : hasBearPA;
+        if (tf !== 'H1' && !hasMatchingPA) {
+          filteredChop += 1;
+          delete confirmRef.current[key];
+          slotStatusRef.current[key] = `Tunggu konfirmasi ${trend.direction === 'BUY' ? 'RBS Flip / TL Retest / Bull Engulf' : 'SBR Flip / TL Retest / Bear Engulf'}`;
+          continue;
+        }
+
+        // 2f) Macro EMA Trend Gate: halang BUY bila SELL masih kuat (dan sebaliknya)
         const againstMacro =
           (trend.direction === 'BUY' && macro.bias === 'BEARISH') ||
           (trend.direction === 'SELL' && macro.bias === 'BULLISH');
@@ -2279,7 +2341,16 @@ export default function App() {
     }
     const pnlPts = sig.direction === 'BUY' ? currentPrice - sig.entry : sig.entry - currentPrice;
 
-    // Jika Auto Break-Even aktif, SL sudah berada di Entry → risiko 0!
+    // Jika Profit Lock atau Auto Break-Even aktif, SL sudah selamat → risiko 0 / untung dikunci!
+    if (sig.profitLockActive) {
+      return {
+        label: 'BIAR DULU',
+        lossPct: 0,
+        pnlPts,
+        reason: 'PROFIT LOCK AKTIF — untung +25% TP1 sudah dikunci',
+        inGrace: false,
+      };
+    }
     if (sig.breakEvenActive) {
       return {
         label: 'BIAR DULU',
@@ -2483,8 +2554,14 @@ export default function App() {
           </div>
           <div className="flex items-center gap-1.5">
             {sig.breakEvenActive && (
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-400/50">
-                BE AKTIF
+              <span
+                className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                  sig.profitLockActive
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+                    : 'bg-amber-500/20 text-amber-300 border-amber-400/50'
+                }`}
+              >
+                {sig.profitLockActive ? 'PROFIT LOCK' : 'BE AKTIF'}
               </span>
             )}
             <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 flex items-center gap-1">
@@ -3128,7 +3205,7 @@ export default function App() {
                         <td className="py-2.5 px-3">
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              j.status === 'TP HIT'
+                              j.status === 'TP HIT' || j.status === 'PROFIT LOCK'
                                 ? 'bg-emerald-500/20 text-emerald-300'
                                 : j.status === 'SL HIT'
                                   ? 'bg-rose-500/20 text-rose-300'

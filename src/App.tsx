@@ -30,7 +30,7 @@ type Direction = 'BUY' | 'SELL';
 type SignalType = 'Pullback' | 'DIRECT' | 'RSS';
 type ZoneSource = 'Wick' | 'Body';
 type HTFResolution = '1 hour' | '4 hours' | '1 day';
-type TradeStatus = 'TP HIT' | 'SL HIT' | 'CUT MANUAL' | 'EXPIRED';
+type TradeStatus = 'TP HIT' | 'SL HIT' | 'CUT MANUAL' | 'BE EXIT';
 type AIAdvice = 'BIAR DULU' | 'BERSEDIA CUT' | 'CUT SEKARANG';
 
 interface PricePoint {
@@ -108,6 +108,36 @@ interface OBAnalysis {
   htfBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
 }
 
+interface SBRRBSFlip {
+  type: 'SBR_FLIP' | 'RBS_FLIP' | 'NONE';
+  level: number | null;
+  retested: boolean;
+  rejected: boolean;
+  label: string;
+}
+
+interface TrendlineRetest {
+  type: 'BEARISH_TL_RETEST' | 'BULLISH_TL_RETEST' | 'NONE';
+  idx1: number;
+  price1: number;
+  idx2: number;
+  price2: number;
+  endPrice: number;
+  label: string;
+}
+
+interface EngulfingPattern {
+  type: 'BEARISH_ENGULFING' | 'BULLISH_ENGULFING' | 'NONE';
+  label: string;
+}
+
+interface PriceActionAnalysis {
+  sbrRbs: SBRRBSFlip;
+  trendline: TrendlineRetest;
+  engulfing: EngulfingPattern;
+  bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+}
+
 interface Signal {
   id: string;
   asset: Asset;
@@ -120,9 +150,12 @@ interface Signal {
   slBase: number;
   tpBase: number;
   slActive: number;
-  tpActive: number;
+  tp1: number; // 50% target (TP1)
+  tpActive: number; // Full TP (TP2)
+  beTriggerPrice: number; // 50% daripada TP1 → aktifkan BE (SL = Entry)
   rrRatio: number;
   breakEvenActive: boolean;
+  setupTags: string[]; // SBR Flip / RBS Flip / TL Break & Retest / Bearish Engulfing / Bullish Engulfing
   obContext: string;
   obZoneMidpoint: number | null;
   obZoneTop: number | null;
@@ -133,7 +166,6 @@ interface Signal {
   obCloseTicks: number;
   htfAligned: boolean;
   createdAt: number;
-  expiresAt: number;
   holdAcknowledged: boolean;
 }
 
@@ -175,14 +207,14 @@ const AUTO_SCAN_INTERVAL_MS = 20000; // Imbas setiap 20s (elak signal bertukar s
 const OB_BREACH_CONFIRM_TICKS = 3; // Perlu 3 tick berturut-turut sebelum dianggap pecah zon OB
 const CIRCUIT_BREAKER_SL_LIMIT = 3; // 3 SL berturut-turut → kunci auto-scan aset 30 minit
 const CIRCUIT_BREAKER_LOCK_MS = 30 * 60 * 1000;
-const BREAK_EVEN_TRIGGER_RATIO = 0.5; // +50% ke TP → alih SL ke Entry (Risiko 0)
+const BE_TP1_HALF_RATIO = 0.5; // Bila harga capai separuh (50%) TP1 → alih SL ke Entry (Risiko 0)
 const AI_LEARN_MIN_TRADES = 4; // Minimum trade sebelum AI mula belajar/tapis kombinasi
 const AI_LEARN_BLOCK_WINRATE = 45; // Sekat kombinasi jika win rate < 45%
 
 // LocalStorage keys (data kekal walaupun refresh / tutup tab phone)
 const LS_KEYS = {
   journal: 'ai_trading_journal_v2',
-  signals: 'ai_trading_signals_v2',
+  signals: 'ai_trading_signals_v3',
   cooldowns: 'ai_trading_cooldowns_v2',
   circuit: 'ai_trading_circuit_v2',
   rr: 'ai_trading_rr_v2',
@@ -214,12 +246,6 @@ const COOLDOWN_AFTER_CLOSE_MS: Record<Timeframe, number> = {
 const SL_DISTANCES: Record<Asset, Record<Timeframe, number>> = {
   BTC: { M5: 350, M15: 560, H1: 1050 },
   GOLD: { M5: 5, M15: 8, H1: 15 },
-};
-
-const EXPIRY_MINUTES: Record<Timeframe, number> = {
-  M5: 15,
-  M15: 45,
-  H1: 180,
 };
 
 const TIMEFRAMES: Timeframe[] = ['M5', 'M15', 'H1'];
@@ -665,6 +691,228 @@ function analyzeBankOB(history: PricePoint[], config: BankOBConfig): OBAnalysis 
 // TREND & SIGNAL SCORING
 // =============================================================================
 
+// =============================================================================
+// PRICE ACTION ENGINE: SBR/RBS FLIP + TRENDLINE BREAK & RETEST + ENGULFING
+// =============================================================================
+
+function buildMicroCandles(history: PricePoint[], groupSize = 3): PricePoint[] {
+  if (history.length < 4) return history;
+  const out: PricePoint[] = [];
+  for (let i = 0; i < history.length; i += groupSize) {
+    const chunk = history.slice(i, i + groupSize);
+    if (chunk.length === 0) continue;
+    const open = chunk[0].open;
+    const close = chunk[chunk.length - 1].close;
+    const high = Math.max(...chunk.map((c) => c.high));
+    const low = Math.min(...chunk.map((c) => c.low));
+    out.push({ open, high, low, close, price: close, time: chunk[chunk.length - 1].time });
+  }
+  return out;
+}
+
+function detectEngulfing(history: PricePoint[], asset: Asset): EngulfingPattern {
+  const candles = buildMicroCandles(history, 3);
+  if (candles.length < 2) return { type: 'NONE', label: 'Tiada Engulfing' };
+
+  const prev = candles[candles.length - 2];
+  const curr = candles[candles.length - 1];
+  const minBody = asset === 'GOLD' ? 0.15 : curr.close * 0.00004;
+
+  const prevBull = prev.close > prev.open;
+  const prevBear = prev.close < prev.open;
+  const currBear = curr.close < curr.open;
+  const currBull = curr.close > curr.open;
+
+  const prevBody = Math.abs(prev.close - prev.open);
+  const currBody = Math.abs(curr.close - curr.open);
+
+  // Bearish Engulfing: candle merah telan candle hijau
+  if (
+    prevBull &&
+    currBear &&
+    currBody >= minBody &&
+    currBody > prevBody * 0.9 &&
+    curr.open >= prev.close - minBody * 0.3 &&
+    curr.close <= prev.open + minBody * 0.3
+  ) {
+    return { type: 'BEARISH_ENGULFING', label: 'Bearish Engulfing' };
+  }
+
+  // Bullish Engulfing: candle hijau telan candle merah
+  if (
+    prevBear &&
+    currBull &&
+    currBody >= minBody &&
+    currBody > prevBody * 0.9 &&
+    curr.open <= prev.close + minBody * 0.3 &&
+    curr.close >= prev.open - minBody * 0.3
+  ) {
+    return { type: 'BULLISH_ENGULFING', label: 'Bullish Engulfing' };
+  }
+
+  return { type: 'NONE', label: 'Tiada Engulfing' };
+}
+
+function detectSBRRBSFlip(history: PricePoint[], asset: Asset): SBRRBSFlip {
+  if (history.length < 10) {
+    return { type: 'NONE', level: null, retested: false, rejected: false, label: 'Tiada Flip' };
+  }
+  const latest = history[history.length - 1].close;
+  const allHigh = Math.max(...history.map((h) => h.high));
+  const allLow = Math.min(...history.map((h) => h.low));
+  const span = Math.max(allHigh - allLow, asset === 'GOLD' ? 0.8 : latest * 0.0003);
+  const tol = Math.max(span * 0.12, asset === 'GOLD' ? 0.25 : latest * 0.00012);
+
+  // Cari swing awal (separuh pertama-dua pertiga sejarah) — zon yang DAH wujud sebelum ini
+  const splitIdx = Math.max(3, Math.floor(history.length * 0.65));
+  const early = history.slice(0, splitIdx);
+  const later = history.slice(splitIdx);
+
+  // 1) Semak SBR Flip: Support lama pecah ke bawah → naik test balik → reject ke bawah (SELL)
+  const earlyLow = Math.min(...early.map((h) => h.low));
+  const brokeBelow = later.some((h) => h.close < earlyLow - tol * 0.6);
+  const retestedFromBelow = later.some((h) => h.high >= earlyLow - tol && h.high <= earlyLow + tol);
+  const rejectedDown = latest <= earlyLow;
+  if (brokeBelow && retestedFromBelow && rejectedDown) {
+    return {
+      type: 'SBR_FLIP',
+      level: earlyLow,
+      retested: true,
+      rejected: true,
+      label: `SBR Flip @ ${fmtPrice(asset, earlyLow)}`,
+    };
+  }
+
+  // 2) Semak RBS Flip: Resistance lama pecah ke atas → turun test balik → hold ke atas (BUY)
+  const earlyHigh = Math.max(...early.map((h) => h.high));
+  const brokeAbove = later.some((h) => h.close > earlyHigh + tol * 0.6);
+  const retestedFromAbove = later.some((h) => h.low <= earlyHigh + tol && h.low >= earlyHigh - tol);
+  const heldUp = latest >= earlyHigh;
+  if (brokeAbove && retestedFromAbove && heldUp) {
+    return {
+      type: 'RBS_FLIP',
+      level: earlyHigh,
+      retested: true,
+      rejected: true,
+      label: `RBS Flip @ ${fmtPrice(asset, earlyHigh)}`,
+    };
+  }
+
+  return { type: 'NONE', level: null, retested: false, rejected: false, label: 'Tiada SBR/RBS Flip' };
+}
+
+function detectTrendlineBreakRetest(history: PricePoint[], asset: Asset): TrendlineRetest {
+  const empty: TrendlineRetest = {
+    type: 'NONE',
+    idx1: 0,
+    price1: 0,
+    idx2: 0,
+    price2: 0,
+    endPrice: 0,
+    label: 'Tiada TL Retest',
+  };
+  if (history.length < 10) return empty;
+
+  const n = history.length;
+  const allHigh = Math.max(...history.map((h) => h.high));
+  const allLow = Math.min(...history.map((h) => h.low));
+  const span = Math.max(allHigh - allLow, asset === 'GOLD' ? 0.8 : history[n - 1].price * 0.0003);
+  const tol = Math.max(span * 0.14, asset === 'GOLD' ? 0.25 : history[n - 1].price * 0.00012);
+
+  // Cari 2 swing low awal (untuk ascending support TL → Bearish TL Break & Retest)
+  const mid = Math.floor(n * 0.55);
+  let low1Idx = 0;
+  for (let i = 1; i < Math.floor(mid * 0.6); i++) {
+    if (history[i].low < history[low1Idx].low) low1Idx = i;
+  }
+  let low2Idx = Math.floor(mid * 0.6);
+  for (let i = low2Idx; i < mid; i++) {
+    if (history[i].low < history[low2Idx].low) low2Idx = i;
+  }
+  if (low2Idx > low1Idx && history[low2Idx].low > history[low1Idx].low) {
+    const p1 = history[low1Idx].low;
+    const p2 = history[low2Idx].low;
+    const slope = (p2 - p1) / (low2Idx - low1Idx);
+    const tlAt = (idx: number) => p1 + slope * (idx - low1Idx);
+
+    const after = history.slice(low2Idx + 1);
+    const brokeDown = after.some((h, j) => h.close < tlAt(low2Idx + 1 + j) - tol * 0.5);
+    const retestedTL = after.some((h, j) => {
+      const tl = tlAt(low2Idx + 1 + j);
+      return h.high >= tl - tol && h.high <= tl + tol;
+    });
+    const endTL = tlAt(n - 1);
+    if (brokeDown && retestedTL && history[n - 1].close < endTL) {
+      return {
+        type: 'BEARISH_TL_RETEST',
+        idx1: low1Idx,
+        price1: p1,
+        idx2: low2Idx,
+        price2: p2,
+        endPrice: endTL,
+        label: 'TL Break & Retest (SELL)',
+      };
+    }
+  }
+
+  // Cari 2 swing high awal (untuk descending resistance TL → Bullish TL Break & Retest)
+  let high1Idx = 0;
+  for (let i = 1; i < Math.floor(mid * 0.6); i++) {
+    if (history[i].high > history[high1Idx].high) high1Idx = i;
+  }
+  let high2Idx = Math.floor(mid * 0.6);
+  for (let i = high2Idx; i < mid; i++) {
+    if (history[i].high > history[high2Idx].high) high2Idx = i;
+  }
+  if (high2Idx > high1Idx && history[high2Idx].high < history[high1Idx].high) {
+    const p1 = history[high1Idx].high;
+    const p2 = history[high2Idx].high;
+    const slope = (p2 - p1) / (high2Idx - high1Idx);
+    const tlAt = (idx: number) => p1 + slope * (idx - high1Idx);
+
+    const after = history.slice(high2Idx + 1);
+    const brokeUp = after.some((h, j) => h.close > tlAt(high2Idx + 1 + j) + tol * 0.5);
+    const retestedTL = after.some((h, j) => {
+      const tl = tlAt(high2Idx + 1 + j);
+      return h.low <= tl + tol && h.low >= tl - tol;
+    });
+    const endTL = tlAt(n - 1);
+    if (brokeUp && retestedTL && history[n - 1].close > endTL) {
+      return {
+        type: 'BULLISH_TL_RETEST',
+        idx1: high1Idx,
+        price1: p1,
+        idx2: high2Idx,
+        price2: p2,
+        endPrice: endTL,
+        label: 'TL Break & Retest (BUY)',
+      };
+    }
+  }
+
+  return empty;
+}
+
+function analyzePriceAction(history: PricePoint[], asset: Asset): PriceActionAnalysis {
+  const sbrRbs = detectSBRRBSFlip(history, asset);
+  const trendline = detectTrendlineBreakRetest(history, asset);
+  const engulfing = detectEngulfing(history, asset);
+
+  let bullScore = 0;
+  let bearScore = 0;
+  if (sbrRbs.type === 'RBS_FLIP') bullScore += 2;
+  if (sbrRbs.type === 'SBR_FLIP') bearScore += 2;
+  if (trendline.type === 'BULLISH_TL_RETEST') bullScore += 2;
+  if (trendline.type === 'BEARISH_TL_RETEST') bearScore += 2;
+  if (engulfing.type === 'BULLISH_ENGULFING') bullScore += 1;
+  if (engulfing.type === 'BEARISH_ENGULFING') bearScore += 1;
+
+  const bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
+    bullScore > bearScore ? 'BULLISH' : bearScore > bullScore ? 'BEARISH' : 'NEUTRAL';
+
+  return { sbrRbs, trendline, engulfing, bias };
+}
+
 function calcEMA(values: number[], period: number): number {
   if (values.length === 0) return 0;
   const k = 2 / (Math.max(2, period) + 1);
@@ -796,14 +1044,32 @@ function buildSignalCandidate(
   momentum: number,
   entry: number,
   ob: OBAnalysis,
+  pa: PriceActionAnalysis,
   rrRatio: number,
   learnBoost: number,
   nowTs: number
 ): Signal {
   const baseDist = SL_DISTANCES[asset][tf];
   const tpDist = baseDist * rrRatio;
+  const tp1Dist = tpDist * 0.5;
+  const beTriggerDist = tp1Dist * BE_TP1_HALF_RATIO; // Separuh daripada TP1!
+
   const slBase = direction === 'BUY' ? entry - baseDist : entry + baseDist;
   const tpBase = direction === 'BUY' ? entry + tpDist : entry - tpDist;
+  const tp1 = direction === 'BUY' ? entry + tp1Dist : entry - tp1Dist;
+  const beTriggerPrice = direction === 'BUY' ? entry + beTriggerDist : entry - beTriggerDist;
+
+  // Kumpul tag pengesahan Price Action (SBR/RBS Flip + TL Break & Retest + Engulfing)
+  const setupTags: string[] = [];
+  if (direction === 'SELL') {
+    if (pa.sbrRbs.type === 'SBR_FLIP') setupTags.push('SBR Flip');
+    if (pa.trendline.type === 'BEARISH_TL_RETEST') setupTags.push('TL Break & Retest');
+    if (pa.engulfing.type === 'BEARISH_ENGULFING') setupTags.push('Bearish Engulfing');
+  } else {
+    if (pa.sbrRbs.type === 'RBS_FLIP') setupTags.push('RBS Flip');
+    if (pa.trendline.type === 'BULLISH_TL_RETEST') setupTags.push('TL Break & Retest');
+    if (pa.engulfing.type === 'BULLISH_ENGULFING') setupTags.push('Bullish Engulfing');
+  }
 
   // Semak konteks Bank OB & HTF sebagai rujukan confluence sahaja (SL kekal standard)
   const matchedZone = direction === 'BUY' ? ob.nearestBuyZone : ob.nearestSellZone;
@@ -823,13 +1089,15 @@ function buildSignalCandidate(
           : 'Fresh Sell Zone';
     if (htfAligned) obContext += ' + HTF';
   }
+  if (setupTags.length > 0) {
+    obContext = `${setupTags.join(' + ')} • ${obContext}`;
+  }
 
-  // Score strictly in 85 - 95%, termasuk bonus daripada pembelajaran Jurnal AI
-  let rawScore = 85 + Math.round(momentum * 5) + learnBoost;
-  if (matchedZone && !matchedZone.tested) rawScore += 3;
+  // Score strictly in 85 - 95%, termasuk bonus daripada pembelajaran Jurnal AI & Price Action
+  let rawScore = 85 + Math.round(momentum * 4) + learnBoost + setupTags.length;
+  if (matchedZone && !matchedZone.tested) rawScore += 2;
   else if (matchedZone) rawScore += 1;
   if (htfAligned) rawScore += 2;
-  if (signalType === 'Pullback' || signalType === 'RSS') rawScore += 1;
   const score = Math.max(85, Math.min(95, rawScore));
 
   return {
@@ -844,9 +1112,12 @@ function buildSignalCandidate(
     slBase,
     tpBase,
     slActive: slBase,
+    tp1,
     tpActive: tpBase,
+    beTriggerPrice,
     rrRatio,
     breakEvenActive: false,
+    setupTags,
     obContext,
     obZoneMidpoint: matchedZone ? matchedZone.midpoint : null,
     obZoneTop: matchedZone ? matchedZone.top : null,
@@ -857,7 +1128,6 @@ function buildSignalCandidate(
     obCloseTicks: 0,
     htfAligned,
     createdAt: nowTs,
-    expiresAt: nowTs + EXPIRY_MINUTES[tf] * 60 * 1000,
     holdAcknowledged: false,
   };
 }
@@ -870,6 +1140,7 @@ interface LiveOBChartProps {
   asset: Asset;
   feed: FeedState;
   ob: OBAnalysis;
+  pa: PriceActionAnalysis;
   config: BankOBConfig;
   activeSignals: Signal[];
 }
@@ -878,6 +1149,7 @@ const LiveOBChart: React.FC<LiveOBChartProps> = ({
   asset,
   feed,
   ob,
+  pa,
   config,
   activeSignals,
 }) => {
@@ -1149,6 +1421,54 @@ const LiveOBChart: React.FC<LiveOBChartProps> = ({
                 );
               })}
 
+            {/* Price Action: SBR / RBS Flip Level */}
+            {pa.sbrRbs.level !== null && (
+              <g>
+                <line
+                  x1={padL}
+                  x2={width - padR}
+                  y1={toY(pa.sbrRbs.level)}
+                  y2={toY(pa.sbrRbs.level)}
+                  stroke={pa.sbrRbs.type === 'SBR_FLIP' ? '#f43f5e' : '#22c55e'}
+                  strokeWidth="1.4"
+                  strokeDasharray="6 3"
+                />
+                <text
+                  x={padL + 6}
+                  y={toY(pa.sbrRbs.level) - 4}
+                  fill={pa.sbrRbs.type === 'SBR_FLIP' ? '#fb7185' : '#4ade80'}
+                  fontSize="8.8"
+                  fontWeight="700"
+                >
+                  {pa.sbrRbs.type === 'SBR_FLIP' ? 'SBR FLIP (SELL)' : 'RBS FLIP (BUY)'}
+                </text>
+              </g>
+            )}
+
+            {/* Price Action: Trendline Break & Retest */}
+            {pa.trendline.type !== 'NONE' && (
+              <g>
+                <line
+                  x1={toX(pa.trendline.idx1)}
+                  y1={toY(pa.trendline.price1)}
+                  x2={toX(history.length - 1)}
+                  y2={toY(pa.trendline.endPrice)}
+                  stroke={pa.trendline.type === 'BEARISH_TL_RETEST' ? '#fb7185' : '#38bdf8'}
+                  strokeWidth="1.5"
+                  strokeDasharray="4 2"
+                />
+                <text
+                  x={toX(pa.trendline.idx2)}
+                  y={toY(pa.trendline.price2) - 5}
+                  fill={pa.trendline.type === 'BEARISH_TL_RETEST' ? '#fda4af' : '#7dd3fc'}
+                  fontSize="8.2"
+                  fontWeight="700"
+                >
+                  {pa.trendline.label}
+                </text>
+              </g>
+            )}
+
             {/* Active Signal Entry & SL Lines */}
             {activeSignals.map((sig) => (
               <g key={sig.id}>
@@ -1399,9 +1719,11 @@ export default function App() {
     saveLS(LS_KEYS.circuit, circuit);
   }, [circuit]);
 
-  // Bank OB live analysis for both assets
+  // Bank OB & Price Action live analysis for both assets
   const btcOB = useMemo(() => analyzeBankOB(btcFeed.history, obConfig), [btcFeed.history, obConfig]);
   const goldOB = useMemo(() => analyzeBankOB(goldFeed.history, obConfig), [goldFeed.history, obConfig]);
+  const btcPA = useMemo(() => analyzePriceAction(btcFeed.history, 'BTC'), [btcFeed.history]);
+  const goldPA = useMemo(() => analyzePriceAction(goldFeed.history, 'GOLD'), [goldFeed.history]);
 
   // Enjin Pembelajaran AI berasaskan rekod Jurnal sebenar
   const aiLearning = useMemo(() => {
@@ -1563,7 +1885,7 @@ export default function App() {
     });
   }, []);
 
-  // Monitor active signals pada setiap tick harga live (TP HIT, SL HIT, AUTO BE, OB Breach)
+  // Monitor active signals pada setiap tick harga live (TP HIT, SL HIT, AUTO BE @ 50% TP1, OB Breach)
   useEffect(() => {
     const currentSignals = signalsRef.current;
     if (currentSignals.length === 0) return;
@@ -1577,43 +1899,19 @@ export default function App() {
       const feed = sig.asset === 'BTC' ? btcFeed : goldFeed;
       const currentPrice = feed.price;
 
-      // Check expiry even if feed paused
-      const expired = now >= sig.expiresAt;
-
+      // Jika feed OFFLINE, kekalkan signal (tiada close palsu & tiada expired entry)
       if (feed.status !== 'LIVE' || currentPrice === null) {
-        if (expired) {
-          anyChanged = true;
-          const closePrice = currentPrice ?? sig.entry;
-          const pnlPts = sig.direction === 'BUY' ? closePrice - sig.entry : sig.entry - closePrice;
-          closedEntries.push({
-            id: `jrn-${sig.id}`,
-            asset: sig.asset,
-            tf: sig.tf,
-            direction: sig.direction,
-            signalType: sig.signalType,
-            score: sig.score,
-            entry: sig.entry,
-            close: closePrice,
-            sl: sig.slActive,
-            tp: sig.tpActive,
-            pnlPts,
-            status: 'EXPIRED',
-            obContext: sig.obContext,
-            openedAt: sig.createdAt,
-            closedAt: now,
-          });
-        } else {
-          remaining.push(sig);
-        }
+        remaining.push(sig);
         continue;
       }
 
-      // Auto Break-Even (BE): bila untung cecah +50% ke TP, alih SL ke Entry (Risiko 0!)
+      // Auto Break-Even (BE): bila TP1 dah capai separuh (50% TP1), alih SL ke Entry (Risiko 0!)
       let slActive = sig.slActive;
       let breakEvenActive = sig.breakEvenActive ?? false;
-      const tpDist = Math.max(Math.abs(sig.tpActive - sig.entry), 0.0001);
+      const tp1Val = sig.tp1 ?? (sig.entry + sig.tpActive) / 2;
+      const tp1Dist = Math.max(Math.abs(tp1Val - sig.entry), 0.0001);
       const favMove = sig.direction === 'BUY' ? currentPrice - sig.entry : sig.entry - currentPrice;
-      if (!breakEvenActive && favMove >= tpDist * BREAK_EVEN_TRIGGER_RATIO) {
+      if (!breakEvenActive && favMove >= tp1Dist * BE_TP1_HALF_RATIO) {
         breakEvenActive = true;
         slActive = sig.entry;
         anyChanged = true;
@@ -1642,10 +1940,10 @@ export default function App() {
       const midpointBreached = midpointTicks >= OB_BREACH_CONFIRM_TICKS;
       const invalidated = closeTicks >= OB_BREACH_CONFIRM_TICKS;
 
-      if (hitTP || hitSL || expired) {
+      if (hitTP || hitSL) {
         anyChanged = true;
-        const status: TradeStatus = hitTP ? 'TP HIT' : hitSL ? (breakEvenActive ? 'EXPIRED' : 'SL HIT') : 'EXPIRED';
-        const closePrice = hitTP ? sig.tpActive : hitSL ? slActive : currentPrice;
+        const status: TradeStatus = hitTP ? 'TP HIT' : breakEvenActive ? 'BE EXIT' : 'SL HIT';
+        const closePrice = hitTP ? sig.tpActive : slActive;
         const pnlPts = sig.direction === 'BUY' ? closePrice - sig.entry : sig.entry - closePrice;
         closedEntries.push({
           id: `jrn-${sig.id}`,
@@ -1795,6 +2093,7 @@ export default function App() {
       }
 
       const ob = analyzeBankOB(feed.history, cfg);
+      const pa = analyzePriceAction(feed.history, asset);
       // Macro EMA Gate (menggunakan sejarah panjang unik dalam localStorage supaya GOLD tak lawan trend besar!)
       const macro = computeMacroTrend(macroHistoryRef.current[asset], feed.history, asset);
       // H1 MTF Gate: kira arah H1 terlebih dahulu sebagai penapis utama M5/M15
@@ -1910,6 +2209,7 @@ export default function App() {
               trend.momentum,
               feed.price,
               ob,
+              pa,
               currentRR,
               learnBoost,
               now
@@ -2113,7 +2413,7 @@ export default function App() {
               {tf}
             </span>
             <span className="text-[11px] text-slate-400 font-medium">
-              SL Asas: {SL_DISTANCES[asset][tf]} • Exp: {EXPIRY_MINUTES[tf]}m
+              SL Asas: {SL_DISTANCES[asset][tf]} • Rujukan H1
             </span>
           </div>
           <div className="text-xs text-slate-400 flex items-center justify-between gap-2 pt-1">
@@ -2194,6 +2494,20 @@ export default function App() {
           </div>
         </div>
 
+        {/* Price Action Tags (SBR/RBS Flip + TL Break & Retest + Engulfing) */}
+        {sig.setupTags && sig.setupTags.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {sig.setupTags.map((tag) => (
+              <span
+                key={tag}
+                className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-violet-500/15 border border-violet-400/35 text-violet-200"
+              >
+                {tag}
+              </span>
+            ))}
+          </div>
+        )}
+
         {/* Prices Grid */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
           <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2">
@@ -2228,12 +2542,30 @@ export default function App() {
           </div>
         </div>
 
+        {/* TP1 & Auto Break-Even Trigger Strip */}
+        <div className="grid grid-cols-2 gap-2 text-[11px] font-mono-num">
+          <div className="rounded-lg bg-slate-900/70 border border-emerald-500/20 px-2.5 py-1.5 flex items-center justify-between">
+            <span className="text-slate-400 font-sans text-[10px] font-semibold">TP1 (50%)</span>
+            <span className="text-emerald-300 font-bold">
+              {fmtPrice(asset, sig.tp1 ?? (sig.entry + sig.tpActive) / 2)}
+            </span>
+          </div>
+          <div className={`rounded-lg px-2.5 py-1.5 border flex items-center justify-between ${sig.breakEvenActive ? 'bg-amber-500/15 border-amber-400/40' : 'bg-slate-900/70 border-slate-800'}`}>
+            <span className="text-slate-400 font-sans text-[10px] font-semibold">BE @ 50% TP1</span>
+            <span className={`font-bold ${sig.breakEvenActive ? 'text-amber-300' : 'text-sky-300'}`}>
+              {sig.breakEvenActive
+                ? 'AKTIF'
+                : fmtPrice(asset, sig.beTriggerPrice ?? sig.entry + (sig.tpActive - sig.entry) * 0.25)}
+            </span>
+          </div>
+        </div>
+
         {/* Bank OB by Ariffin Confluence Strip */}
         <div className="rounded-lg bg-slate-900/80 border border-slate-800 px-2.5 py-2 text-[11px] flex flex-col gap-1">
           <div className="flex flex-wrap items-center justify-between gap-1">
             <span className="font-semibold text-sky-300 flex items-center gap-1">
               <Layers className="w-3.5 h-3.5" />
-              Bank OB: {sig.obContext}
+              {sig.obContext}
             </span>
             {sig.obZoneMidpoint !== null && (
               <span className={`font-mono-num text-[10px] ${sig.obMidpointBreached ? 'text-rose-400 font-bold' : 'text-slate-300'}`}>
@@ -2244,7 +2576,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* PnL & Expiry Row */}
+        {/* PnL & Active Status Row (Tiada Expired Entry) */}
         <div className="flex items-center justify-between text-xs px-0.5">
           <div className="flex items-center gap-2">
             <span className="text-slate-400">PnL Semasa:</span>
@@ -2256,9 +2588,9 @@ export default function App() {
               {fmtPts(asset, advice.pnlPts)} pts
             </span>
           </div>
-          <div className="flex items-center gap-1 text-slate-300 font-mono-num text-[11px]">
-            <Clock className="w-3.5 h-3.5 text-slate-400" />
-            <span>Exp: {fmtCountdown(sig.expiresAt, nowTick)}</span>
+          <div className="flex items-center gap-1 text-slate-400 font-mono-num text-[11px]">
+            <Clock className="w-3.5 h-3.5 text-slate-500" />
+            <span>Masuk: {fmtTime(sig.createdAt)}</span>
           </div>
         </div>
 
@@ -2465,6 +2797,7 @@ export default function App() {
             asset="BTC"
             feed={btcFeed}
             ob={btcOB}
+            pa={btcPA}
             config={obConfig}
             activeSignals={signals.filter((s) => s.asset === 'BTC')}
           />
@@ -2472,6 +2805,7 @@ export default function App() {
             asset="GOLD"
             feed={goldFeed}
             ob={goldOB}
+            pa={goldPA}
             config={obConfig}
             activeSignals={signals.filter((s) => s.asset === 'GOLD')}
           />
